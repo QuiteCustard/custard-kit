@@ -85,7 +85,8 @@ Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-
 - `sessions` — `appendUserSession`: a race-safe INSERT onto an auth collection's session array
 - `advisory-lock` — Postgres advisory locks on a named key (`team-record:12`):
   `holdAdvisoryLock(payload, transactionID, key)` on the caller's transaction,
-  `withAdvisoryLock(payload, key, run)` in a transaction of its own that retries a busy lock,
+  `withAdvisoryLock(payload, key, run)` in a transaction of its own that retries a busy lock and
+  is handed to `run` (`req: { transactionID }` keeps `run`'s work on the lock's connection),
   `withAdvisoryLocks(payload, keys, run)`, the same for a set of keys taken in sorted order, and
   `advisoryLockSql(key)` for a raw drizzle transaction
 - `sync-lock` — `createSyncLock({slug, table, staleMs})`: single-flight locking for a long job, as a

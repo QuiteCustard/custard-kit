@@ -43,9 +43,16 @@ export const holdAdvisoryLock = async (
 }
 
 /**
- * Runs `run` while holding an advisory lock on `key`, in a transaction of its own that only scopes
- * the lock: `run`'s own writes go wherever it sends them. Without transaction support, `run` runs
- * unlocked.
+ * The transaction scoping a lock, handed to `run`: null when the adapter has no transactions. Work
+ * that passes it on (`req: { transactionID }`, `transactionDb`) runs on the lock's own connection,
+ * so a holder takes one pooled connection, not two.
+ */
+export type LockTransaction = number | string | null
+
+/**
+ * Runs `run` while holding an advisory lock on `key`, in a transaction of its own that scopes the
+ * lock: `run`'s own writes go wherever it sends them, its own transaction (`run`'s argument)
+ * included. Without transaction support, `run` runs unlocked.
  *
  * A busy lock is retried with backoff until it is free, never skipped. Throws when it is still
  * held after two minutes.
@@ -59,7 +66,7 @@ export const holdAdvisoryLock = async (
 export const withAdvisoryLock = async <Result>(
   payload: BasePayload,
   key: string,
-  run: () => Promise<Result>,
+  run: (transactionID: LockTransaction) => Promise<Result>,
 ): Promise<Result> => {
   const deadline = Date.now() + waitMs
 
@@ -80,11 +87,11 @@ export const withAdvisoryLock = async <Result>(
 const runIfLockFree = async <Result>(
   payload: BasePayload,
   key: string,
-  run: () => Promise<Result>,
+  run: (transactionID: LockTransaction) => Promise<Result>,
 ): Promise<{ result: Result } | null> => {
   const transactionID = await payload.db.beginTransaction()
 
-  if (transactionID == null) return { result: await run() }
+  if (transactionID == null) return { result: await run(null) }
 
   let outcome: { result: Result } | null
 
@@ -95,7 +102,7 @@ const runIfLockFree = async <Result>(
       ),
     )
 
-    outcome = isRecord(row) && row.acquired === true ? { result: await run() } : null
+    outcome = isRecord(row) && row.acquired === true ? { result: await run(transactionID) } : null
   } catch (error) {
     await payload.db.rollbackTransaction(transactionID)
 
@@ -110,7 +117,7 @@ const runIfLockFree = async <Result>(
 
 /**
  * Runs `run` while holding advisory locks on every one of `keys`, in a transaction of its own that
- * only scopes the locks, like `withAdvisoryLock`, whose locks these exclude. Without transaction
+ * scopes the locks and is handed to `run`, like `withAdvisoryLock`, whose locks these exclude. Without transaction
  * support, `run` runs unlocked. A repeated key is locked once; an empty list locks nothing, so `run`
  * never waits.
  *
@@ -126,7 +133,7 @@ const runIfLockFree = async <Result>(
 export const withAdvisoryLocks = async <Result>(
   payload: BasePayload,
   keys: readonly string[],
-  run: () => Promise<Result>,
+  run: (transactionID: LockTransaction) => Promise<Result>,
 ): Promise<Result> => {
   const sortedKeys = [...new Set(keys)].sort()
   const deadline = Date.now() + waitMs
@@ -148,18 +155,18 @@ export const withAdvisoryLocks = async <Result>(
 const runIfLocksFree = async <Result>(
   payload: BasePayload,
   sortedKeys: string[],
-  run: () => Promise<Result>,
+  run: (transactionID: LockTransaction) => Promise<Result>,
 ): Promise<{ result: Result } | { busy: string }> => {
   const transactionID = await payload.db.beginTransaction()
 
-  if (transactionID == null) return { result: await run() }
+  if (transactionID == null) return { result: await run(null) }
 
   let outcome: { result: Result } | { busy: string }
 
   try {
     const busy = await firstBusyKey(payload, transactionID, sortedKeys)
 
-    outcome = busy === undefined ? { result: await run() } : { busy }
+    outcome = busy === undefined ? { result: await run(transactionID) } : { busy }
   } catch (error) {
     await payload.db.rollbackTransaction(transactionID)
 

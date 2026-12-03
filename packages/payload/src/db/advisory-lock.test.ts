@@ -6,10 +6,12 @@ import { isRecord } from '@quitecustard/core/utils/is-record'
 import {
   advisoryLockSql,
   holdAdvisoryLock,
+  type LockTransaction,
   withAdvisoryLock,
   withAdvisoryLocks,
 } from './advisory-lock.js'
 import { resultRows } from './sql-result.js'
+import { transactionDb } from './transaction-db.js'
 import { databaseUrl, startTestPayload } from '@quitecustard/payload/database.fixture.js'
 import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
 
@@ -100,10 +102,13 @@ describe('withAdvisoryLock', () => {
   // The same hash of the same key as holdAdvisoryLock, so the two exclude each other.
   it('tries the lock on its own transaction, then runs and commits when it is free', async () => {
     const { payload, session, ended } = lockPayload([free])
-
-    await expect(withAdvisoryLock(payload, 'k', () => Promise.resolve('done'))).resolves.toBe(
-      'done',
+    const run = vi.fn<(transactionID: LockTransaction) => Promise<string>>(() =>
+      Promise.resolve('done'),
     )
+
+    await expect(withAdvisoryLock(payload, 'k', run)).resolves.toBe('done')
+    // `run` gets the lock's transaction, to do its own work on the same connection.
+    expect(run.mock.calls).toEqual([[7]])
     expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual([
       {
         text: 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired',
@@ -147,8 +152,10 @@ describe('withAdvisoryLock', () => {
 
   it('runs unlocked when the adapter has no transactions', async () => {
     const { payload, session } = lockPayload([], false)
+    const run = vi.fn<(transactionID: LockTransaction) => Promise<number>>(() => Promise.resolve(1))
 
-    await expect(withAdvisoryLock(payload, 'k', () => Promise.resolve(1))).resolves.toBe(1)
+    await expect(withAdvisoryLock(payload, 'k', run)).resolves.toBe(1)
+    expect(run.mock.calls).toEqual([[null]])
     expect(session.calls()).toBe(0)
   })
 })
@@ -171,10 +178,12 @@ describe('withAdvisoryLocks', () => {
   // the first key they share instead of each holding one the other needs.
   it('try-locks each distinct key once, in sorted order, then runs and commits', async () => {
     const { payload, session, ended } = lockPayload([free, free, free])
+    const run = vi.fn<(transactionID: LockTransaction) => Promise<string>>(() =>
+      Promise.resolve('done'),
+    )
 
-    await expect(
-      withAdvisoryLocks(payload, ['b', 'c', 'a', 'b'], () => Promise.resolve('done')),
-    ).resolves.toBe('done')
+    await expect(withAdvisoryLocks(payload, ['b', 'c', 'a', 'b'], run)).resolves.toBe('done')
+    expect(run.mock.calls).toEqual([[7]])
     expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual(
       ['a', 'b', 'c'].map((key) => ({
         text: 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired',
@@ -281,8 +290,10 @@ describe('withAdvisoryLocks', () => {
 
   it('runs unlocked when the adapter has no transactions', async () => {
     const { payload, session } = lockPayload([], false)
+    const run = vi.fn<(transactionID: LockTransaction) => Promise<number>>(() => Promise.resolve(1))
 
-    await expect(withAdvisoryLocks(payload, ['a', 'b'], () => Promise.resolve(1))).resolves.toBe(1)
+    await expect(withAdvisoryLocks(payload, ['a', 'b'], run)).resolves.toBe(1)
+    expect(run.mock.calls).toEqual([[null]])
     expect(session.calls()).toBe(0)
   })
 
@@ -379,6 +390,21 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
 
     await expect(waiter).resolves.toBe('done')
     expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('hands run the transaction holding the locks', async () => {
+    const heldOn = async (transactionID: LockTransaction) => {
+      const [row] = resultRows(
+        await transactionDb(payload, transactionID).execute(
+          sql`SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()`,
+        ),
+      )
+
+      return isRecord(row) ? row.held : null
+    }
+
+    await expect(withAdvisoryLock(payload, key('t'), heldOn)).resolves.toBe(1)
+    await expect(withAdvisoryLocks(payload, [key('t'), key('u')], heldOn)).resolves.toBe(2)
   })
 
   it('locks a repeated key once, and releases it', async () => {
