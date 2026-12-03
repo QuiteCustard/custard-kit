@@ -1,6 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { sql } from 'drizzle-orm'
+import type { BasePayload } from 'payload'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { isRecord } from '@quitecustard/core/utils/is-record'
-import { advisoryLockSql, holdAdvisoryLock, withAdvisoryLock } from './advisory-lock.js'
+import {
+  advisoryLockSql,
+  holdAdvisoryLock,
+  withAdvisoryLock,
+  withAdvisoryLocks,
+} from './advisory-lock.js'
+import { resultRows } from './sql-result.js'
+import { databaseUrl, startTestPayload } from '@quitecustard/payload/database.fixture.js'
 import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
 
 const lockPayload = (responses: unknown[], transactions = true) => {
@@ -140,5 +150,275 @@ describe('withAdvisoryLock', () => {
 
     await expect(withAdvisoryLock(payload, 'k', () => Promise.resolve(1))).resolves.toBe(1)
     expect(session.calls()).toBe(0)
+  })
+})
+
+/** The key each try-lock statement a fake session received was bound to, in order. */
+const lockedKeys = (session: ReturnType<typeof fakeDrizzle>) =>
+  session.statements.map((sent) => statement(JSON.parse(sent)).params[0])
+
+describe('withAdvisoryLocks', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  // Every caller takes a shared pair of keys in the same order, so two overlapping sets meet at
+  // the first key they share instead of each holding one the other needs.
+  it('try-locks each distinct key once, in sorted order, then runs and commits', async () => {
+    const { payload, session, ended } = lockPayload([free, free, free])
+
+    await expect(
+      withAdvisoryLocks(payload, ['b', 'c', 'a', 'b'], () => Promise.resolve('done')),
+    ).resolves.toBe('done')
+    expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual(
+      ['a', 'b', 'c'].map((key) => ({
+        text: 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired',
+        params: [key],
+      })),
+    )
+    expect(ended).toEqual(['commit'])
+  })
+
+  it('stops at the first busy key, rolls back and retries the whole set', async () => {
+    const { payload, session, ended } = lockPayload([free, busy, busy, free, free])
+    const run = vi.fn(() => Promise.resolve('done'))
+    const result = withAdvisoryLocks(payload, ['b', 'a'], run)
+
+    await vi.runAllTimersAsync()
+
+    await expect(result).resolves.toBe('done')
+    expect(lockedKeys(session)).toEqual(['a', 'b', 'a', 'a', 'b'])
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(ended).toEqual(['rollback', 'rollback', 'commit'])
+  })
+
+  it('counts an answer with no row as busy', async () => {
+    const { payload, ended } = lockPayload([{ rows: [] }, free])
+    const result = withAdvisoryLocks(payload, ['a'], () => Promise.resolve('done'))
+
+    await vi.runAllTimersAsync()
+
+    await expect(result).resolves.toBe('done')
+    expect(ended).toEqual(['rollback', 'commit'])
+  })
+
+  it('backs off from 50ms, doubling to a 2s cap, plus up to 50ms of jitter', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+
+    const { payload } = lockPayload([...Array.from({ length: 8 }, () => busy), free])
+    const start = Date.now()
+    const startedAt: number[] = []
+
+    vi.spyOn(payload.db, 'beginTransaction').mockImplementation(() => {
+      startedAt.push(Date.now() - start)
+
+      return Promise.resolve(7)
+    })
+
+    const result = withAdvisoryLocks(payload, ['a'], () => Promise.resolve('done'))
+
+    await vi.runAllTimersAsync()
+
+    await expect(result).resolves.toBe('done')
+    expect(startedAt).toEqual([0, 75, 200, 425, 850, 1675, 3300, 5325, 7350])
+  })
+
+  it('gives up after two minutes with withAdvisoryLock’s error, naming the busy key', async () => {
+    const single = lockPayload(Array.from({ length: 200 }, () => busy))
+    const multi = lockPayload(Array.from({ length: 400 }, (_, index) => (index % 2 ? busy : free)))
+    const run = vi.fn(() => Promise.resolve('done'))
+    const error = new Error('Advisory lock "k" still held after 120000ms')
+    const singleRefused = expect(withAdvisoryLock(single.payload, 'k', run)).rejects.toEqual(error)
+    const multiRefused = expect(withAdvisoryLocks(multi.payload, ['k', 'a'], run)).rejects.toEqual(
+      error,
+    )
+
+    await vi.advanceTimersByTimeAsync(121_000)
+    await singleRefused
+    await multiRefused
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('retries up to the two-minute mark, and not at it', async () => {
+    const early = lockPayload([busy, busy])
+    const onTime = lockPayload([busy, busy])
+    const earlyBegin = vi.spyOn(early.payload.db, 'beginTransaction')
+    const onTimeBegin = vi.spyOn(onTime.payload.db, 'beginTransaction')
+    const run = () => Promise.resolve('done')
+    const earlyRefused = expect(withAdvisoryLocks(early.payload, ['k'], run)).rejects.toThrow(
+      /"k" still held/,
+    )
+
+    vi.setSystemTime(Date.now() + 119_999)
+    await vi.runAllTimersAsync()
+    await earlyRefused
+
+    const onTimeRefused = expect(withAdvisoryLocks(onTime.payload, ['k'], run)).rejects.toThrow(
+      /"k" still held/,
+    )
+
+    vi.setSystemTime(Date.now() + 120_000)
+    await vi.runAllTimersAsync()
+    await onTimeRefused
+    expect(earlyBegin).toHaveBeenCalledTimes(2)
+    expect(onTimeBegin).toHaveBeenCalledTimes(1)
+  })
+
+  it('rolls back and rethrows when run throws', async () => {
+    const failure = new Error('run failed')
+    const { payload, ended } = lockPayload([free, free])
+
+    await expect(
+      withAdvisoryLocks(payload, ['a', 'b'], () => Promise.reject(failure)),
+    ).rejects.toBe(failure)
+    expect(ended).toEqual(['rollback'])
+  })
+
+  it('runs unlocked when the adapter has no transactions', async () => {
+    const { payload, session } = lockPayload([], false)
+
+    await expect(withAdvisoryLocks(payload, ['a', 'b'], () => Promise.resolve(1))).resolves.toBe(1)
+    expect(session.calls()).toBe(0)
+  })
+
+  it('runs an empty list once, locking nothing', async () => {
+    const { payload, session, ended } = lockPayload([])
+
+    await expect(withAdvisoryLocks(payload, [], () => Promise.resolve(1))).resolves.toBe(1)
+    expect(session.calls()).toBe(0)
+    expect(ended).toEqual(['commit'])
+  })
+})
+
+describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
+  let payload: BasePayload
+
+  // Keys of this run only, so a parallel run against the same database never meets them.
+  const prefix = `custard-kit-test:${randomUUID()}:`
+  const key = (name: string) => prefix + name
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  beforeAll(async () => {
+    payload = await startTestPayload()
+  })
+
+  afterAll(async () => {
+    await payload.destroy()
+  })
+
+  /** Whether another connection could take the key now: an autocommit try-lock, released at once. */
+  const isFree = async (name: string) => {
+    const [row] = resultRows(
+      await payload.db.drizzle.execute(
+        sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key(name)}, 0)) AS acquired`,
+      ),
+    )
+
+    return isRecord(row) && row.acquired === true
+  }
+
+  /** Holds the key through `withAdvisoryLock` until the returned release is called. */
+  const holdKey = async (name: string) => {
+    const taken = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    const holder = withAdvisoryLock(payload, key(name), async () => {
+      taken.resolve()
+      await released.promise
+    })
+
+    await Promise.race([taken.promise, holder])
+
+    return async () => {
+      released.resolve()
+      await holder
+    }
+  }
+
+  it('lets callers with overlapping keys in opposite orders all finish, one at a time', async () => {
+    let running = 0
+    let mostAtOnce = 0
+
+    const work = async () => {
+      running++
+      mostAtOnce = Math.max(mostAtOnce, running)
+      await pause(100)
+      running--
+    }
+
+    await Promise.all([
+      withAdvisoryLocks(payload, [key('x'), key('y'), key('z')], work),
+      withAdvisoryLocks(payload, [key('z'), key('y'), key('x')], work),
+      withAdvisoryLocks(payload, [key('y'), key('w')], work),
+      withAdvisoryLocks(payload, [key('w'), key('z')], work),
+    ])
+
+    expect(mostAtOnce).toBe(1)
+  })
+
+  it('backs off from a held key, holding none of the others, then runs once it is free', async () => {
+    const release = await holdKey('h')
+    const run = vi.fn(() => Promise.resolve('done'))
+    const waiter = withAdvisoryLocks(payload, [key('h'), key('g')], run)
+    let sawFree = false
+
+    for (let probe = 0; probe < 10 && !sawFree; probe++) {
+      sawFree = await isFree('g')
+
+      await pause(30)
+    }
+
+    expect(sawFree).toBe(true)
+    expect(run).not.toHaveBeenCalled()
+
+    await release()
+
+    await expect(waiter).resolves.toBe('done')
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('locks a repeated key once, and releases it', async () => {
+    await expect(
+      withAdvisoryLocks(payload, [key('d'), key('e'), key('d')], () => isFree('d')),
+    ).resolves.toBe(false)
+    expect(await isFree('d')).toBe(true)
+  })
+
+  it('releases every key when run throws', async () => {
+    const failure = new Error('run failed')
+
+    await expect(
+      withAdvisoryLocks(payload, [key('p'), key('q')], () => Promise.reject(failure)),
+    ).rejects.toBe(failure)
+    expect([await isFree('p'), await isFree('q')]).toEqual([true, true])
+  })
+
+  it('gives up after two minutes with withAdvisoryLock’s error', async () => {
+    const release = await holdKey('k')
+    const run = vi.fn(() => Promise.resolve('done'))
+    const error = new Error(`Advisory lock "${key('k')}" still held after 120000ms`)
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+
+    try {
+      const multiRefused = expect(
+        withAdvisoryLocks(payload, [key('j'), key('k')], run),
+      ).rejects.toEqual(error)
+      const singleRefused = expect(withAdvisoryLock(payload, key('k'), run)).rejects.toEqual(error)
+
+      vi.setSystemTime(Date.now() + 120_000)
+      await multiRefused
+      await singleRefused
+    } finally {
+      vi.useRealTimers()
+      await release()
+    }
+
+    expect(run).not.toHaveBeenCalled()
+    expect(await isFree('j')).toBe(true)
   })
 })

@@ -107,3 +107,84 @@ const runIfLockFree = async <Result>(
 
   return outcome
 }
+
+/**
+ * Runs `run` while holding advisory locks on every one of `keys`, in a transaction of its own that
+ * only scopes the locks, like `withAdvisoryLock`, whose locks these exclude. Without transaction
+ * support, `run` runs unlocked. A repeated key is locked once; an empty list locks nothing, so `run`
+ * never waits.
+ *
+ * ```ts
+ * await withAdvisoryLocks(payload, [`team-record:${home}`, `team-record:${away}`], () => report())
+ * ```
+ *
+ * Keys are try-locked one at a time in sorted order. When one is busy, the attempt rolls back,
+ * releasing every key it took, and the whole set is retried with backoff until it is free; between
+ * attempts a waiter holds no locks and no connection. Throws, naming the busy key, when the set is
+ * still not free after two minutes.
+ */
+export const withAdvisoryLocks = async <Result>(
+  payload: BasePayload,
+  keys: readonly string[],
+  run: () => Promise<Result>,
+): Promise<Result> => {
+  const sortedKeys = [...new Set(keys)].sort()
+  const deadline = Date.now() + waitMs
+
+  for (let attempt = 0; ; attempt++) {
+    const outcome = await runIfLocksFree(payload, sortedKeys, run)
+    const timedOut = Date.now() >= deadline
+
+    if ('result' in outcome) return outcome.result
+    if (timedOut) throw new Error(`Advisory lock "${outcome.busy}" still held after ${waitMs}ms`)
+
+    const backoffMs = Math.min(maxBackoffMs, 50 * 2 ** attempt) + Math.random() * 50
+
+    await new Promise((resolve) => setTimeout(resolve, backoffMs))
+  }
+}
+
+/** One attempt: `run` under every lock when all are free; else the first busy key, none held. */
+const runIfLocksFree = async <Result>(
+  payload: BasePayload,
+  sortedKeys: string[],
+  run: () => Promise<Result>,
+): Promise<{ result: Result } | { busy: string }> => {
+  const transactionID = await payload.db.beginTransaction()
+
+  if (transactionID == null) return { result: await run() }
+
+  let outcome: { result: Result } | { busy: string }
+
+  try {
+    const busy = await firstBusyKey(payload, transactionID, sortedKeys)
+
+    outcome = busy === undefined ? { result: await run() } : { busy }
+  } catch (error) {
+    await payload.db.rollbackTransaction(transactionID)
+
+    throw error
+  }
+
+  if ('result' in outcome) await payload.db.commitTransaction(transactionID)
+  else await payload.db.rollbackTransaction(transactionID)
+
+  return outcome
+}
+
+/** Try-locks each key in turn on the transaction, stopping at the first one already held. */
+const firstBusyKey = async (
+  payload: BasePayload,
+  transactionID: number | string,
+  sortedKeys: string[],
+): Promise<string | undefined> => {
+  const db = transactionDb(payload, transactionID)
+
+  for (const key of sortedKeys) {
+    const [row] = resultRows(
+      await db.execute(sql`SELECT pg_try_advisory_xact_lock(${lockId(key)}) AS acquired`),
+    )
+
+    if (!isRecord(row) || row.acquired !== true) return key
+  }
+}
