@@ -16,6 +16,28 @@ describe('isDuplicateError', () => {
     ).toBe(true)
   })
 
+  // The adapter writes its field error in the admin's language, so the shape decides.
+  it("detects the adapter's converted violation in any language", () => {
+    const converted = (message: string) => ({
+      data: { errors: [{ message, path: 'account', tableName: 'notification_settings' }] },
+    })
+
+    expect(isDuplicateError(converted('Wert muss einzigartig sein'))).toBe(true)
+    expect(isDuplicateError(converted('El valor debe ser único'))).toBe(true)
+    expect(
+      isDuplicateError({ data: { errors: [{ message: 'Wert muss einzigartig sein' }] } }),
+    ).toBe(false)
+  })
+
+  it("detects the driver's code on the error or on the one it wraps", () => {
+    expect(isDuplicateError(Object.assign(new Error('Failed query'), { code: '23505' }))).toBe(true)
+    expect(isDuplicateError(new Error('Failed query', { cause: { code: '23505' } }))).toBe(true)
+    expect(isDuplicateError(new Error('Failed query', { cause: { code: '23503' } }))).toBe(false)
+    expect(isDuplicateError(Object.assign(new Error('Failed query'), { code: '23503' }))).toBe(
+      false,
+    )
+  })
+
   // Swallowing an unrelated failure as "already exists" would retry forever against a database
   // that is simply down.
   it('lets unrelated failures through so they fail fast', () => {
