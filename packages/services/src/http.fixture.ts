@@ -39,6 +39,13 @@ const bodyText = (init: RequestInit | undefined): string | null => {
   if (typeof body === 'string') return body
   if (body instanceof URLSearchParams) return body.toString()
 
+  // A multipart upload records its JSON part, which is where Discord reads the message from.
+  if (body instanceof FormData) {
+    const payload = body.get('payload_json')
+
+    return typeof payload === 'string' ? payload : null
+  }
+
   return null
 }
 
@@ -80,6 +87,9 @@ export const stubFetch = (responses: StubResponse[]) => {
 
   return { requests, calls: () => call }
 }
+
+/** A recorded request's JSON body, unchecked, for `toMatchObject` and `toEqual`. */
+export const sentBody = (body: string | null | undefined): unknown => JSON.parse(body ?? '{}')
 
 /** Silences a module's console output for one test, and hands back what it would have written. */
 export const captureConsole = () => {

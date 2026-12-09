@@ -11,8 +11,7 @@ import { createPublicKey, verify, type KeyObject } from 'node:crypto'
 //
 // DISCORD_APP_PUBLIC_KEY is the bare 32-byte key, while createPublicKey wants SPKI DER - hence the
 // fixed 12-byte Ed25519 SPKI header (RFC 8410: SEQUENCE -> AlgorithmIdentifier id-Ed25519
-// 1.3.101.112 -> BIT STRING). Web Crypto can import the raw key directly, but this path is
-// synchronous and doesn't depend on the runtime's Ed25519 support in webcrypto.
+// 1.3.101.112 -> BIT STRING).
 const ed25519SpkiPrefix = Buffer.from('302a300506032b6570032100', 'hex')
 const hexRe = /^[0-9a-f]+$/i
 
@@ -22,8 +21,7 @@ const timestampRe = /^\d{1,12}$/
 
 // Keyed by the raw hex so two apps' keys can't share a slot, and cached because a key is fixed for
 // the life of an app. `null` records a MALFORMED key, so it fails closed without being re-parsed on
-// every request. A missing key returns before this map is touched - there is no string to key a
-// slot on - so correcting either one takes effect on the next call rather than at a restart.
+// every request. A missing key returns before this map is touched.
 const cachedKeys = new Map<string, KeyObject | null>()
 
 const getPublicKey = (raw: string | undefined): KeyObject | null => {
@@ -47,6 +45,49 @@ const getPublicKey = (raw: string | undefined): KeyObject | null => {
   return key
 }
 
+/** Options for {@link verifyInteractionSignature} and {@link signatureRefusal}. */
+export type SignatureOptions = { publicKey?: string; maxAgeSeconds?: number }
+
+/**
+ * Why a request's signature is refused, or null when it verifies:
+ * - `missing-key`: no public key was passed or set.
+ * - `malformed-key`: the key isn't 64 hex characters.
+ * - `stale`: the timestamp is malformed, or further than `maxAgeSeconds` from this machine's clock.
+ * - `bad-signature`: the signature doesn't verify against the key.
+ */
+export const signatureRefusal = (
+  rawBody: string,
+  signature: string,
+  timestamp: string,
+  { publicKey = process.env.DISCORD_APP_PUBLIC_KEY, maxAgeSeconds = 300 }: SignatureOptions = {},
+): 'missing-key' | 'malformed-key' | 'stale' | 'bad-signature' | null => {
+  if (!publicKey) return 'missing-key'
+
+  const key = getPublicKey(publicKey)
+
+  if (!key) return 'malformed-key'
+  if (!timestampRe.test(timestamp)) return 'stale'
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > maxAgeSeconds) return 'stale'
+
+  // Buffer.from(x, 'hex') drops invalid characters instead of throwing, so a junk signature would
+  // otherwise be truncated into a short buffer and compared.
+  if (signature.length !== 128 || !hexRe.test(signature)) return 'bad-signature'
+
+  try {
+    // `null` is the required algorithm for Ed25519 - the hash is part of the scheme.
+    const verified = verify(
+      null,
+      Buffer.from(timestamp + rawBody),
+      key,
+      Buffer.from(signature, 'hex'),
+    )
+
+    return verified ? null : 'bad-signature'
+  } catch {
+    return 'bad-signature'
+  }
+}
+
 /**
  * Verifies a Discord interaction signature. Returns false rather than throwing on any malformed
  * input, so the caller can answer every bad request with a flat 401.
@@ -62,25 +103,5 @@ export const verifyInteractionSignature = (
   rawBody: string,
   signature: string,
   timestamp: string,
-  {
-    publicKey = process.env.DISCORD_APP_PUBLIC_KEY,
-    maxAgeSeconds = 300,
-  }: { publicKey?: string; maxAgeSeconds?: number } = {},
-): boolean => {
-  if (!timestampRe.test(timestamp)) return false
-  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > maxAgeSeconds) return false
-
-  const key = getPublicKey(publicKey)
-
-  // The length/charset check is load-bearing, not belt-and-braces: Buffer.from(x, 'hex') silently
-  // drops invalid characters instead of throwing, so a junk signature would otherwise be truncated
-  // into a short buffer and compared rather than rejected outright.
-  if (!key || signature.length !== 128 || !hexRe.test(signature)) return false
-
-  try {
-    // `null` is the required algorithm for Ed25519 - the hash is part of the scheme.
-    return verify(null, Buffer.from(timestamp + rawBody), key, Buffer.from(signature, 'hex'))
-  } catch {
-    return false
-  }
-}
+  options: SignatureOptions = {},
+): boolean => signatureRefusal(rawBody, signature, timestamp, options) === null

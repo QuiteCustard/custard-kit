@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { verifyInteractionSignature } from './verify-interaction.js'
+import { signatureRefusal, verifyInteractionSignature } from './verify-interaction.js'
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 
@@ -163,5 +163,21 @@ describe('verifyInteractionSignature', () => {
     for (const ts of ['', 'abc', '1e9', ' 1755777600', '-1755777600', '1755777600.5']) {
       expect(verify({ ts, sig: signBody(ts, rawBody) })).toBe(false)
     }
+  })
+})
+
+describe('signatureRefusal', () => {
+  const refusal = (over: { body?: string; sig?: string; ts?: string; key?: string } = {}) =>
+    signatureRefusal(over.body ?? rawBody, over.sig ?? signature, over.ts ?? timestamp, {
+      publicKey: over.key ?? publicKeyHex,
+    })
+
+  it('names why a request is refused, and is null for a genuine one', () => {
+    expect(refusal()).toBeNull()
+    expect(refusal({ key: '' })).toBe('missing-key')
+    expect(refusal({ key: 'not-hex' })).toBe('malformed-key')
+    expect(refusal({ ts: '1755770000' })).toBe('stale')
+    expect(refusal({ body: '{"type":2}' })).toBe('bad-signature')
+    expect(refusal({ sig: 'z'.repeat(128) })).toBe('bad-signature')
   })
 })

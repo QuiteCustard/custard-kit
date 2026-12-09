@@ -75,7 +75,7 @@ describe('exchangeCode', () => {
 
     await expect(
       exchangeCode('code-1', 'v', 'https://example.test/cb', credentials),
-    ).rejects.toThrow(/unexpected response shape/)
+    ).rejects.toThrow(/without an access token/)
   })
 })
 
@@ -117,14 +117,14 @@ describe('rate limiting', () => {
   it('gives up after five attempts', async () => {
     const { calls } = stubFetch([{ status: 429, headers: { 'retry-after': '1' } }])
 
-    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/rate limit exceeded/)
+    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/5 times in a row/)
     expect(calls()).toBe(5)
   })
 
   it('refuses an outsized Retry-After rather than stalling silently', async () => {
     stubFetch([{ status: 429, headers: { 'retry-after': '600' } }])
 
-    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/excessive Retry-After/)
+    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/over the 30s limit/)
   })
 
   // Retry-After is seconds by spec but MAY be an HTTP-date, which parseFloat reads as NaN - and a
@@ -146,7 +146,7 @@ describe('rate limiting', () => {
 
     stubFetch([{ status: 429, headers: { 'retry-after': later } }])
 
-    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/excessive Retry-After/)
+    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/over the 30s limit/)
   })
 
   it('falls back to one second for an unreadable Retry-After', async () => {
@@ -193,7 +193,7 @@ describe('fetchDiscordUserById', () => {
     await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/404/)
 
     stubFetch([{ body: { id: '1' } }])
-    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/unexpected response shape/)
+    await expect(fetchDiscordUserById('1', auth)).rejects.toThrow(/without an id or username/)
   })
 })
 
@@ -265,9 +265,7 @@ describe('fetchGuildMemberUsernames', () => {
     await expect(fetchGuildMemberUsernames('guild-1', auth)).rejects.toThrow(/403/)
 
     stubFetch([{ body: { message: 'nope' } }])
-    await expect(fetchGuildMemberUsernames('guild-1', auth)).rejects.toThrow(
-      /unexpected response shape/,
-    )
+    await expect(fetchGuildMemberUsernames('guild-1', auth)).rejects.toThrow(/as a non-list/)
   })
 })
 

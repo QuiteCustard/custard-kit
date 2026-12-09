@@ -1,12 +1,16 @@
 import { sleep } from '@quitecustard/core/utils/sleep'
 import { isRecord } from '@quitecustard/core/utils/is-record'
-import { discordApiBase } from './api.js'
+import { discordApiBase, jsonRequest, retryAfterSeconds } from './api.js'
 
 /** OAuth app credentials, each falling back to its environment variable when omitted. */
 export type DiscordAppAuth = { appId?: string; clientSecret?: string }
 
 /** Bot credentials. `botToken` falls back to `DISCORD_APP_TOKEN` when omitted. */
 export type DiscordBotAuth = { botToken?: string }
+
+const unreadableUser = 'Discord sent a user without an id or username'
+const missingOauthCredentials =
+  'No Discord OAuth credentials: pass `appId`/`clientSecret` or set DISCORD_APP_ID / DISCORD_CLIENT_SECRET'
 
 /** The subset of a Discord user this client parses out and guarantees the shape of. */
 export interface DiscordUser {
@@ -16,23 +20,14 @@ export interface DiscordUser {
 }
 
 const parseDiscordUser = (data: unknown): DiscordUser => {
-  if (
-    !data ||
-    typeof data !== 'object' ||
-    !('id' in data) ||
-    typeof data.id !== 'string' ||
-    !data.id ||
-    !('username' in data) ||
-    typeof data.username !== 'string'
-  )
-    throw new Error('Discord user fetch returned unexpected response shape')
+  if (!isRecord(data)) throw new Error(unreadableUser)
 
-  return {
-    id: data.id,
-    username: data.username,
-    global_name:
-      'global_name' in data && typeof data.global_name === 'string' ? data.global_name : null,
-  }
+  const { id, username, global_name: globalName } = data
+
+  if (typeof id !== 'string' || id === '') throw new Error(unreadableUser)
+  if (typeof username !== 'string') throw new Error(unreadableUser)
+
+  return { id, username, global_name: typeof globalName === 'string' ? globalName : null }
 }
 
 /**
@@ -48,10 +43,7 @@ export const exchangeCode = async (
   const clientId = auth.appId ?? process.env.DISCORD_APP_ID
   const clientSecret = auth.clientSecret ?? process.env.DISCORD_CLIENT_SECRET
 
-  if (!clientId || !clientSecret || !redirectUri)
-    throw new Error(
-      'No Discord OAuth credentials: pass `appId`/`clientSecret` or set DISCORD_APP_ID / DISCORD_CLIENT_SECRET',
-    )
+  if (!clientId || !clientSecret || !redirectUri) throw new Error(missingOauthCredentials)
 
   const params = new URLSearchParams({
     client_id: clientId,
@@ -62,8 +54,6 @@ export const exchangeCode = async (
     code_verifier: codeVerifier,
   })
 
-  // Same 10s ceiling as the bot lane: this call sits in the middle of a login, so a hung socket
-  // strands the user on Discord's redirect until the platform timeout kills the function.
   const response = await fetch(`${discordApiBase}/oauth2/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -71,63 +61,44 @@ export const exchangeCode = async (
     signal: AbortSignal.timeout(10_000),
   })
 
-  if (!response.ok)
-    throw new Error(`Discord token exchange failed: ${response.status} ${response.statusText}`)
+  const status = `${response.status} ${response.statusText}`
+
+  if (!response.ok) throw new Error(`Couldn't exchange the Discord OAuth code: ${status}`)
 
   const data: unknown = await response.json()
+  const token = isRecord(data) && typeof data.access_token === 'string' ? data.access_token : ''
 
-  if (
-    !data ||
-    typeof data !== 'object' ||
-    !('access_token' in data) ||
-    typeof data.access_token !== 'string' ||
-    !data.access_token
-  )
-    throw new Error('Discord token exchange returned unexpected response shape')
+  if (token === '') throw new Error('Discord sent a token response without an access token')
 
-  return data.access_token
+  return token
 }
 
-// Retry-After is seconds by HTTP spec but may be an HTTP-date, which parseFloat reads as NaN - and
-// a NaN slips past both the excessive-backoff refusal and the sleep, turning the whole policy into
-// an immediate retry storm. Anything unreadable falls back to one second.
-const retryAfterSeconds = (header: string | null): number => {
-  const asNumber = parseFloat(header ?? '')
-
-  if (Number.isFinite(asNumber)) return Math.max(0, asNumber)
-
-  const asDate = Date.parse(header ?? '')
-
-  if (Number.isFinite(asDate)) return Math.max(0, (asDate - Date.now()) / 1000)
-
-  return 1
-}
-
-// Fail fast on a hung socket, and refuse outsized Retry-After backoffs, instead of stalling
-// silently: a caller falls back on a throw, but never on a stall. Shared serverless egress IPs can
-// get harsher rate-limit treatment from Discord and Cloudflare than a residential IP, and neither
-// an awaited sleep nor a dead socket logs anything on its own - so every 429 is logged and a
-// throttled environment is visible at a glance.
-const fetchBotApi = async (
+/**
+ * A bot-token request to Discord's REST API. `buildRequest` runs per attempt, since a body can only
+ * be sent once. Each attempt times out after 10 seconds, and every 429 is logged and retried up to
+ * 5 times. Throws without a token, on a Retry-After over 30 seconds, and when the rate limit
+ * outlasts the retries.
+ */
+export const fetchBotApi = async (
   path: string,
   what: string,
-  auth: DiscordBotAuth,
-  init?: { method: 'POST'; body: Record<string, unknown> },
+  auth: DiscordBotAuth = {},
+  buildRequest: () => RequestInit = () => ({}),
 ): Promise<Response> => {
   const botToken = auth.botToken ?? process.env.DISCORD_APP_TOKEN
 
-  // Without this the request goes out as `Bot undefined` and Discord answers 401, which reads as a
-  // revoked token rather than a missing one.
   if (!botToken) throw new Error('No Discord bot token: pass `botToken` or set DISCORD_APP_TOKEN')
 
   for (let attempt = 0; attempt < 5; attempt++) {
+    const request = buildRequest()
+    const headers = new Headers(request.headers)
+
+    headers.set('Authorization', `Bot ${botToken}`)
+
     const response = await fetch(`${discordApiBase}${path}`, {
-      headers: {
-        Authorization: `Bot ${botToken}`,
-        ...(init && { 'content-type': 'application/json' }),
-      },
-      ...(init && { method: init.method, body: JSON.stringify(init.body) }),
       signal: AbortSignal.timeout(10_000),
+      ...request,
+      headers,
     })
 
     if (response.status !== 429) return response
@@ -135,14 +106,15 @@ const fetchBotApi = async (
     const retryAfter = retryAfterSeconds(response.headers.get('Retry-After'))
     console.warn(`[discord] 429 ${what} (attempt ${attempt + 1}/5, retry-after ${retryAfter}s)`)
 
+    const waitTooLong = `Discord asked for a ${retryAfter}s wait, over the 30s limit`
+
     if (attempt === 4) break
-    if (retryAfter > 30)
-      throw new Error(`Discord rate limit with excessive Retry-After (${retryAfter}s)`)
+    if (retryAfter > 30) throw new Error(waitTooLong)
 
     await sleep(retryAfter * 1000)
   }
 
-  throw new Error('Discord rate limit exceeded after 5 attempts')
+  throw new Error(`Discord rate-limited ${what} 5 times in a row`)
 }
 
 /**
@@ -155,6 +127,10 @@ const fetchBotApi = async (
  */
 export const discordDeliveryAllowed = (flag = process.env.DISCORD_DELIVERY): boolean =>
   flag === 'true'
+
+/** What a skipped delivery reports, as a throw or a log line. */
+export const deliveryOffMessage = (what: string) =>
+  `Discord delivery is off (DISCORD_DELIVERY isn't true): skipped ${what}`
 
 /**
  * A bot-token POST with the same 429/timeout discipline as the GET path - for the routes this
@@ -169,10 +145,9 @@ export const postBotApi = async (
   what: string,
   auth: DiscordBotAuth = {},
 ): Promise<Response> => {
-  if (!discordDeliveryAllowed())
-    throw new Error(`Discord delivery is off (DISCORD_DELIVERY is not true) - skipped ${what}`)
+  if (!discordDeliveryAllowed()) throw new Error(deliveryOffMessage(what))
 
-  return fetchBotApi(path, what, auth, { method: 'POST', body })
+  return fetchBotApi(path, what, auth, () => jsonRequest('POST', body))
 }
 
 /**
@@ -184,9 +159,9 @@ export const fetchDiscordUserById = async (
   auth: DiscordBotAuth = {},
 ): Promise<DiscordUser> => {
   const response = await fetchBotApi(`/users/${userId}`, `fetching user ${userId}`, auth)
+  const status = `${response.status} ${response.statusText}`
 
-  if (!response.ok)
-    throw new Error(`Discord user fetch failed: ${response.status} ${response.statusText}`)
+  if (!response.ok) throw new Error(`Couldn't fetch Discord user ${userId}: ${status}`)
 
   return parseDiscordUser(await response.json())
 }
@@ -216,13 +191,15 @@ export const fetchGuildMemberUsernames = async (
       auth,
     )
 
-    if (!response.ok)
-      throw new Error(`Discord guild member list failed: ${response.status} ${response.statusText}`)
+    const status = `${response.status} ${response.statusText}`
+
+    if (!response.ok) throw new Error(`Couldn't list the members of guild ${guildId}: ${status}`)
 
     const data: unknown = await response.json()
 
-    if (!Array.isArray(data))
-      throw new Error('Discord guild member list returned unexpected response shape')
+    const notList = `Discord sent guild ${guildId}'s members as a non-list`
+
+    if (!Array.isArray(data)) throw new Error(notList)
 
     for (const entry of data) {
       if (!isRecord(entry) || !isRecord(entry.user)) continue
@@ -313,8 +290,9 @@ export const fetchDiscordUserByAccessToken = async (accessToken: string): Promis
     signal: AbortSignal.timeout(10_000),
   })
 
-  if (!response.ok)
-    throw new Error(`Discord user fetch failed: ${response.status} ${response.statusText}`)
+  const status = `${response.status} ${response.statusText}`
+
+  if (!response.ok) throw new Error(`Couldn't fetch the signed-in Discord user: ${status}`)
 
   return parseDiscordUser(await response.json())
 }

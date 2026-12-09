@@ -125,7 +125,7 @@ importers:
         specifier: workspace:^
         version: link:../core
       discord-api-types:
-        specifier: ^0.38.15
+        specifier: ^0.38.53
         version: 0.38.53
     devDependencies:
       '@anthropic-ai/sdk':

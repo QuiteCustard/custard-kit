@@ -11,10 +11,7 @@ export const discordWebhookRe =
  * time AND skip a non-matching value at send time, so a webhook can never be pointed at an internal
  * service by whoever can edit the field. An empty value passes - use `required` for that.
  */
-export const validateDiscordWebhookUrl = (value: string | undefined | null): true | string => {
-  if (value && !discordWebhookRe.test(value)) {
-    return 'Must be a Discord webhook URL (https://discord.com/api/webhooks/...)'
-  }
-
-  return true
-}
+export const validateDiscordWebhookUrl = (value: string | undefined | null): true | string =>
+  value && !discordWebhookRe.test(value)
+    ? 'Must be a Discord webhook URL (https://discord.com/api/webhooks/...)'
+    : true
