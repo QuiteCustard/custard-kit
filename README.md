@@ -87,8 +87,9 @@ for the full table.
 
 - `discord/` — api, interactions (option and form readers, edits, follow-ups, files),
   verify-interaction (Ed25519), handle-interaction (a whole interactions endpoint), commands
-  (shape and registration), components (buttons, menus and forms), responder, fake-interaction
-  (test builders), permissions, oauth, webhook-url, invite-url
+  (shape and registration), components (buttons, menus and forms), responder, channel-messages
+  (bot posts outside an interaction, and DMs), fit-reply (reply length and empty rules),
+  character-count, fake-interaction (test builders), permissions, oauth, webhook-url, invite-url
 - `steam/` — id (SteamID64), api, openid ("Sign in through Steam")
 - `startgg/` — oauth, fetch-start-gg-graphql (rate-limited client), validate-url
 - `twitch/` — channel, live-streams (Helix)
