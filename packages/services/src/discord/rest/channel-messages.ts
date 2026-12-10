@@ -4,13 +4,13 @@ import {
   messageRequest,
   type InteractionEdit,
   type InteractionReply,
-} from './interactions.js'
+} from '../interactions/interactions.js'
 import {
   deliveryOffMessage,
   discordDeliveryAllowed,
   fetchBotApi,
   type DiscordBotAuth,
-} from './oauth.js'
+} from './bot-api.js'
 
 // Every call here posts as the bot without anyone having asked, so each one checks
 // `discordDeliveryAllowed` first. Delivery is off in tests and local sessions, so that is logged as

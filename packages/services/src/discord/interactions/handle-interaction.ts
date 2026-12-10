@@ -5,8 +5,8 @@ import type {
 } from 'discord-api-types/v10'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { characterCount, firstCharacters } from './character-count.js'
-import { commandKey, commandLabel, type BotCommand } from './commands.js'
-import type { BotComponent, BotModal } from './components.js'
+import { commandKey, commandLabel, type BotCommand } from '../bot/commands.js'
+import type { BotComponent, BotModal } from '../bot/components.js'
 import { fitReply } from './fit-reply.js'
 import {
   autocompleteLimits,
@@ -22,7 +22,7 @@ import {
   type InteractionMessage,
   type InteractionReply,
 } from './interactions.js'
-import type { InteractionContext } from './responder.js'
+import type { InteractionContext, InteractionRun } from './responder.js'
 import { signatureRefusal } from './verify-interaction.js'
 
 /** Options for {@link createInteractionHandler}. */
@@ -189,7 +189,7 @@ const messageFlagsOf = (interaction: object) =>
     : 0
 
 type Responder<Interaction> = {
-  run?: (interaction: Interaction, context: InteractionContext) => Promise<InteractionReply>
+  run?: InteractionRun<Interaction>
   modal?: (interaction: Interaction) => Promise<APIModalInteractionResponseCallbackData>
   ephemeral?: boolean
   update?: boolean
@@ -371,10 +371,12 @@ export const createInteractionHandler = ({
 
     defer(async () => {
       let reply: InteractionReply | null = null
+      let failed = false
 
       try {
         reply = await run(interaction, context)
       } catch (error) {
+        failed = true
         console.error(`[discord] ${label} failed`, error)
       }
 
@@ -382,7 +384,14 @@ export const createInteractionHandler = ({
 
       // With the reply gone, only a failure has somewhere to go.
       if (replyDeleted) {
-        if (reply === null) await followUp(failure, true)
+        if (failed) await followUp(failure, true)
+
+        return
+      }
+
+      // Null sends nothing. Only a loading message nothing has replaced is left to remove.
+      if (!failed && reply === null) {
+        if (!updatesMessage && !replyEdited) await context.deleteReply()
 
         return
       }

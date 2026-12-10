@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { BotCommand } from './commands.js'
-import type { BotComponent, BotModal } from './components.js'
+import type { BotCommand } from '../bot/commands.js'
+import type { BotComponent, BotModal } from '../bot/components.js'
 import {
   fakeAutocompleteInteraction,
   fakeButtonInteraction,
@@ -19,8 +19,8 @@ import {
   interactionUserId,
   modalText,
   stringOption,
-} from './interactions.js'
-import { hasPermission, permissionBits } from './permissions.js'
+} from '../interactions/interactions.js'
+import { hasPermission, permissionBits } from '../bot/permissions.js'
 
 describe('fakeCommandInteraction', () => {
   it('builds a server slash command the option readers can read', () => {
@@ -241,6 +241,36 @@ describe('runFakeComponent and runFakeModal', () => {
     const { reply } = await runFakeComponent(cancel, fakeButtonInteraction({ customId: 'cancel' }))
 
     expect(reply).toEqual({ components: [] })
+  })
+
+  it('returns a null reply from a run that sends nothing', async () => {
+    const busy = { id: 'busy', update: true, run: async () => null } satisfies BotComponent
+    const { reply, edits } = await runFakeComponent(
+      busy,
+      fakeButtonInteraction({ customId: 'busy' }),
+    )
+
+    expect(reply).toBeNull()
+    expect(edits).toEqual([])
+  })
+
+  it('reports the loading message removed when a command sends nothing without editing', async () => {
+    const silent = {
+      definition: { name: 'silent', description: 'Silent' },
+      run: async () => null,
+    } satisfies BotCommand
+
+    const progress = {
+      definition: { name: 'progress', description: 'Progress' },
+      run: async (_interaction, { editReply }) => {
+        await editReply('Done')
+
+        return null
+      },
+    } satisfies BotCommand
+
+    expect((await runFakeCommand(silent)).replyDeleted).toBe(true)
+    expect((await runFakeCommand(progress)).replyDeleted).toBe(false)
   })
 
   it('runs a form with the fields it was submitted with', async () => {

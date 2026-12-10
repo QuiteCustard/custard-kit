@@ -28,19 +28,28 @@ export type InteractionContext = {
 }
 
 /**
+ * Runs after the interaction is deferred, until the host's time limit for work after a response,
+ * and never past the 15 minutes Discord's token lasts. The returned reply replaces the placeholder,
+ * or after `editReply` edits the reply like any other edit: text is cut to Discord's 2000
+ * characters, and an empty reply counts as a failure. A throw is logged and the person sees a retry
+ * message.
+ *
+ * Null sends nothing more. The reply stays as `editReply` last left it, an update leaves the
+ * component's message as it was, and a loading message that was never edited is deleted.
+ */
+export type InteractionRun<Interaction> = (
+  interaction: Interaction,
+  context: InteractionContext,
+) => Promise<InteractionReply | null>
+
+/**
  * How a command or component answers: `run` after a deferral, or `modal` to open a form at once.
  * `modal` must resolve within Discord's 3-second window, since a form can't follow a deferral.
  */
 export type InteractionResponder<Interaction> =
   | {
-      /**
-       * Runs after the interaction is deferred, until the host's time limit for work after a
-       * response, and never past the 15 minutes Discord's token lasts. The returned reply replaces
-       * the placeholder, or after `editReply` edits the reply like any other edit: text is cut to
-       * Discord's 2000 characters, and an empty reply counts as a failure. A throw is logged and
-       * the person sees a retry message.
-       */
-      run: (interaction: Interaction, context: InteractionContext) => Promise<InteractionReply>
+      /** Answers after the deferral: see {@link InteractionRun}. */
+      run: InteractionRun<Interaction>
       modal?: never
     }
   | {

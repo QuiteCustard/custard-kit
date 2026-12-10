@@ -14,7 +14,7 @@ import type {
 } from 'discord-api-types/v10'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { sleep } from '@quitecustard/core/utils/sleep'
-import { discordApiBase, jsonRequest, retryAfterSeconds } from './api.js'
+import { discordApiBase, jsonRequest, retryAfterSeconds } from '../rest/api.js'
 
 // discord-api-types declares its enums as plain `enum`, so a value import pulls the whole v10
 // barrel into the function. The literals are written out instead, and each `satisfies` pins one to

@@ -14,7 +14,7 @@ import {
   fakeAutocompleteInteraction,
   fakeCommandInteraction,
   fakeUserMenuInteraction,
-} from './fake-interaction.js'
+} from '../testing/fake-interaction.js'
 import {
   attachmentOption,
   autocompleteLimits,

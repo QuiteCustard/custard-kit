@@ -17,11 +17,11 @@ import {
   type APIModalSubmitInteraction,
   type APIUserApplicationCommandInteraction,
 } from 'discord-api-types/v10'
-import { commandLabel, isSlashCommand, type BotCommand } from './commands.js'
-import type { BotComponent, BotModal } from './components.js'
-import { fitReply } from './fit-reply.js'
-import { isOriginalReply, type InteractionReply } from './interactions.js'
-import type { InteractionContext } from './responder.js'
+import { commandLabel, isSlashCommand, type BotCommand } from '../bot/commands.js'
+import type { BotComponent, BotModal } from '../bot/components.js'
+import { fitReply } from '../interactions/fit-reply.js'
+import { isOriginalReply, type InteractionReply } from '../interactions/interactions.js'
+import type { InteractionContext, InteractionRun } from '../interactions/responder.js'
 
 /** Who used the interaction, and where. Everything else gets a fixed value. */
 export type FakeInteractionSource = {
@@ -307,9 +307,7 @@ const defaultInteraction = ({ definition }: BotCommand): APIApplicationCommandIn
 // Runs `run` as the handler would, with a recording context.
 const runFake = async <Interaction>(
   label: string,
-  run:
-    | ((interaction: Interaction, context: InteractionContext) => Promise<InteractionReply>)
-    | undefined,
+  run: InteractionRun<Interaction> | undefined,
   interaction: Interaction,
   update: boolean,
 ) => {
@@ -318,11 +316,14 @@ const runFake = async <Interaction>(
   const { context, edits, followUps, state } = fakeInteractionContext({ update })
   const reply = await run(interaction, context)
 
-  const empty = !state.replyDeleted && !fitReply(reply, { update })
+  const empty = reply !== null && !state.replyDeleted && !fitReply(reply, { update })
 
   if (empty) throw new Error(`${label} returned an empty reply`)
 
-  return { reply, edits, followUps, replyDeleted: state.replyDeleted }
+  // The handler removes a loading message that a null reply leaves unedited.
+  const loadingRemoved = reply === null && !update && edits.length === 0
+
+  return { reply, edits, followUps, replyDeleted: state.replyDeleted || loadingRemoved }
 }
 
 /**
@@ -330,7 +331,8 @@ const runFake = async <Interaction>(
  * alongside what it sent on the way: see {@link fakeInteractionContext}. The interaction defaults
  * to a slash command with no options, or a user menu used on a fake user; a message menu needs one
  * passed. Throws for a command that opens a form, and for an empty reply, which the handler shows
- * as a failure, unless `run` deleted the reply.
+ * as a failure, unless `run` deleted the reply. A `run` that sends nothing returns a null reply,
+ * with `replyDeleted` true when the handler would remove the unedited loading message.
  */
 export const runFakeCommand = async (
   command: BotCommand,

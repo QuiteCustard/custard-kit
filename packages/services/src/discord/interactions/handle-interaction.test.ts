@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { isRecord } from '@quitecustard/core/utils/is-record'
-import type { BotCommand } from './commands.js'
-import type { BotComponent, BotModal } from './components.js'
+import type { BotCommand } from '../bot/commands.js'
+import type { BotComponent, BotModal } from '../bot/components.js'
 import { createInteractionHandler } from './handle-interaction.js'
 import { captureConsole, stubFetch, sentBody } from '@quitecustard/services/http.fixture.js'
 
@@ -528,6 +528,43 @@ describe('createInteractionHandler', () => {
     })
   })
 
+  it('removes the loading message when run returns null without editing', async () => {
+    const { requests } = stubFetch([{ status: 204 }])
+    const silent: BotCommand = {
+      definition: { name: 'silent', description: 'Silent' },
+      run: async () => null,
+    }
+    const { handle, deferred } = setup([silent])
+
+    await handle(signedRequest(commandInteraction('silent')))
+    await deferred[0]?.()
+
+    expect(requests.map(({ method, url }) => [method, url.split('/').pop()])).toEqual([
+      ['DELETE', '@original'],
+    ])
+  })
+
+  it('keeps the last edit when run returns null after editing', async () => {
+    const { requests } = stubFetch([{ body: {} }])
+
+    const progress: BotCommand = {
+      definition: { name: 'progress', description: 'Progress' },
+      run: async (_interaction, { editReply }) => {
+        await editReply('Done: 3 of 3')
+
+        return null
+      },
+    }
+
+    const { handle, deferred } = setup([progress])
+
+    await handle(signedRequest(commandInteraction('progress')))
+    await deferred[0]?.()
+
+    expect(requests.map(({ method }) => method)).toEqual(['PATCH'])
+    expect(sentContent(requests[0]?.body)).toBe('Done: 3 of 3')
+  })
+
   const poll = { question: { text: 'Map?' }, answers: [{ poll_media: { text: 'Dust' } }] }
 
   it('sends a reply that is only a poll', async () => {
@@ -762,6 +799,31 @@ describe('components and forms', () => {
     expect(requests[0]?.method).toBe('PATCH')
     expect(requests[0]?.url).toContain('/messages/@original')
     expect(sentContent(requests[0]?.body)).toBe('Page 2')
+  })
+
+  // Another press may own the message; null must not edit it or count as a failure.
+  it('sends nothing for an update whose run returns null', async () => {
+    const { requests } = stubFetch([{ body: {} }])
+    const { handle, deferred } = setupWith([{ id: 'next', update: true, run: async () => null }])
+
+    await handle(signedRequest(componentInteraction('next')))
+    await deferred[0]?.()
+
+    expect(requests).toEqual([])
+  })
+
+  // `update` is set but there is no message to update, so the loading reply is the one to remove.
+  it('removes the loading reply for an update form from a slash command that returns null', async () => {
+    const { requests } = stubFetch([{ status: 204 }])
+    const { handle, deferred } = setupWith(
+      [],
+      [{ id: 'rename', update: true, run: async () => null }],
+    )
+
+    await handle(signedRequest(formInteraction('rename')))
+    await deferred[0]?.()
+
+    expect(requests.map(({ method }) => method)).toEqual(['DELETE'])
   })
 
   it('keeps the message and tells the person privately when an update fails', async () => {

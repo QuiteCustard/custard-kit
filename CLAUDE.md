@@ -55,10 +55,13 @@ for package contents and consumption options.
   (`format` `media` `url` `utils`), `services` by vendor (`discord` `steam` `startgg` `twitch`
   `ocr`), `payload` by concern (`access` `admin` `db` `documents` `errors` `fields` `operations`; `admin`
   holds `'use client'` components the admin renders by import path), `react` by kind
-  (`hooks`). Put a new
-  module where its neighbours are and keep cross-folder imports rare — today the only ones point at
-  `internal/`. For `services` the folder is load-bearing rather than tidy: flattened, `discord/api`
-  would collide with `steam/api` and `discord/oauth` with `startgg/oauth`.
+  (`hooks`). `services/discord` splits once more by job (`interactions` `bot` `rest` `testing`
+  `ids`), and those subfolders import each other. The other vendor folders stay flat until one
+  holds several separate jobs; then it splits the same way, in a minor version. Put a new module
+  where its neighbours are and keep imports between top-level folders rare — today the only ones
+  point at `internal/`. For
+  `services` the folder is load-bearing rather than tidy: flattened, `discord/rest/api` would
+  collide with `steam/api` and `discord/rest/oauth` with `startgg/oauth`.
 - **The file path IS the public API.** Adding a file adds an export; renaming or deleting one is a
   breaking change exactly like removing a symbol. Pre-1.0 that is a minor bump (`0.1.0` → `0.2.0`)
   and needs no ceremony. After 1.0 it is a major, and the kind thing is to leave the old path for

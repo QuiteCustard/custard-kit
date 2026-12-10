@@ -6,7 +6,7 @@ exposes one module per file — no barrels — so consumers import exactly what 
 ```ts
 import { normaliseSlug } from '@quitecustard/core/format/normalise'
 import { relId } from '@quitecustard/payload/documents/resolve-ref'
-import { verifyInteractionSignature } from '@quitecustard/services/discord/verify-interaction'
+import { verifyInteractionSignature } from '@quitecustard/services/discord/interactions/verify-interaction'
 import { useActionRunner } from '@quitecustard/react/hooks/use-action-runner'
 ```
 
@@ -85,11 +85,10 @@ Standalone API clients. Optional peer dep: `@anthropic-ai/sdk` (only `ocr/scan`)
 Every credential is a parameter falling back to an environment variable — see the package README
 for the full table.
 
-- `discord/` — api, interactions (option and form readers, edits, follow-ups, files),
-  verify-interaction (Ed25519), handle-interaction (a whole interactions endpoint), commands
-  (shape and registration), components (buttons, menus and forms), responder, channel-messages
-  (bot posts outside an interaction, and DMs), fit-reply (reply length and empty rules),
-  character-count, fake-interaction (test builders), permissions, oauth, webhook-url, invite-url
+- `discord/` — `interactions/` (the endpoint handler, signature check, option readers and
+  replies), `bot/` (commands, components and forms, permissions, guild-caller), `rest/` (bot-token
+  requests, channel posts and DMs, user lookups, OAuth), `testing/` (fake interactions), `ids/`
+  (snowflakes, invite and webhook URLs)
 - `steam/` — id (SteamID64), api, openid ("Sign in through Steam")
 - `startgg/` — oauth, fetch-start-gg-graphql (rate-limited client), validate-url
 - `twitch/` — channel, live-streams (Helix)

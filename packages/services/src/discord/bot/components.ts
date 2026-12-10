@@ -2,8 +2,7 @@ import type {
   APIMessageComponentInteraction,
   APIModalSubmitInteraction,
 } from 'discord-api-types/v10'
-import type { InteractionReply } from './interactions.js'
-import type { InteractionContext, InteractionResponder } from './responder.js'
+import type { InteractionResponder, InteractionRun } from '../interactions/responder.js'
 
 type ComponentReplyOptions = {
   /**
@@ -29,8 +28,6 @@ export type BotComponent = ComponentReplyOptions &
  * message of the component that opened the form; a form opened from a command sends a new reply.
  */
 export type BotModal = ComponentReplyOptions & {
-  run: (
-    interaction: APIModalSubmitInteraction,
-    context: InteractionContext,
-  ) => Promise<InteractionReply>
+  /** Answers after the deferral: see {@link InteractionRun}. */
+  run: InteractionRun<APIModalSubmitInteraction>
 }

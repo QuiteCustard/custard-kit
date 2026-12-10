@@ -4,10 +4,10 @@ import type {
   APIApplicationCommandOptionChoice,
   RESTPutAPIApplicationCommandsJSONBody,
 } from 'discord-api-types/v10'
-import { jsonRequest } from './api.js'
-import { characterCount } from './character-count.js'
-import { fetchBotApi } from './oauth.js'
-import type { InteractionResponder } from './responder.js'
+import { jsonRequest } from '../rest/api.js'
+import { characterCount } from '../interactions/character-count.js'
+import { fetchBotApi } from '../rest/bot-api.js'
+import type { InteractionResponder } from '../interactions/responder.js'
 
 /** One command's registration payload, as Discord's bulk-overwrite route takes it. */
 export type CommandDefinition = RESTPutAPIApplicationCommandsJSONBody[number]
