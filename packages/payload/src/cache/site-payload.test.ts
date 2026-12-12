@@ -11,7 +11,7 @@ describe('sitePayload', () => {
   it('asks for the config when the site never handed it over', async () => {
     globalThis.__custardKitSiteConfig = undefined
 
-    await expect(sitePayload()).rejects.toThrow(/call setSiteConfig\(config\)/)
+    await expect(sitePayload()).rejects.toThrow(/call setSiteConfig\(config\).*instrumentation\.ts/)
   })
 
   it('opens Payload with the config the site handed over', async () => {

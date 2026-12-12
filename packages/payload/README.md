@@ -41,8 +41,9 @@ shows on hover — this page is the map, not the reference.
 ### `cache/` — cached reads for Next's `'use cache'`
 
 - `site-payload` — `setSiteConfig` / `sitePayload`: hands the kit the site's Payload config once, for
-  reads that run where no Payload instance can be passed in. Call `setSiteConfig(config)` in a module
-  the root layout and every route handler import
+  reads that run where no Payload instance can be passed in. Call `setSiteConfig(config)` in the
+  Payload config, and import the config from `register()` in `instrumentation.ts` (its Node branch)
+  so every server process has it: route handlers and OG images load no layout
 - `collection-by-where` — `collectionByWhere` (uncached `find` at depth 1), `cachedCollectionByWhere`
   (tagged by `tags`, `tagDocsBy`, `emptyFallback` and `tagEmbedded`; nothing is attached implicitly)
   and `draftAwareCollectionByWhere` (live in draft mode, cached otherwise; neither branch enforces

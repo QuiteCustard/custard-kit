@@ -10,14 +10,24 @@ declare global {
 
 /**
  * Hands the kit the site's Payload config, for the reads that run where no Payload instance can be
- * passed in (Next's `'use cache'` functions, whose arguments form the cache key). Call it once, in
- * a module the root layout and every route handler import:
+ * passed in (Next's `'use cache'` functions, whose arguments form the cache key). Call it in the
+ * Payload config module, and import that module from `register()` in `instrumentation.ts` (its
+ * Node branch), so every server process has it: route handlers and OG images load no layout.
  *
  * ```ts
- * import config from '@payload-config'
+ * // payload.config.ts
  * import { setSiteConfig } from '@quitecustard/payload/cache/site-payload'
  *
+ * const config = buildConfig({ ... })
+ *
  * setSiteConfig(config)
+ *
+ * export default config
+ *
+ * // instrumentation.ts
+ * export const register = async () => {
+ *   if (process.env.NEXT_RUNTIME === 'nodejs') await import('@payload-config')
+ * }
  * ```
  */
 export const setSiteConfig = (config: SiteConfig): void => {
@@ -30,7 +40,7 @@ export const sitePayload = async (): Promise<BasePayload> => {
 
   if (!config)
     throw new Error(
-      '@quitecustard/payload: call setSiteConfig(config) in a module the root layout imports',
+      '@quitecustard/payload: call setSiteConfig(config) in the Payload config, and import the config from register() in instrumentation.ts so every server process has it',
     )
 
   return getPayload({ config })

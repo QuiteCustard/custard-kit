@@ -10,6 +10,7 @@ import {
   Where,
 } from 'payload'
 import { cacheTag, cacheLife } from 'next/cache.js'
+import { definedTagging } from '../internal/defined-tagging.js'
 import { embeddedDocTags, type EmbeddedTags } from './embedded-doc-tags.js'
 import { sitePayload } from './site-payload.js'
 import { tagCache } from './tag-cache.js'
@@ -164,10 +165,5 @@ export const draftAwareCollectionByWhere = async <T extends CollectionSlug>({
       collectionByWhere({ ...args, draft: true })
     : cachedCollectionByWhere({
         ...args,
-        tags,
-        // Conditional spreads: the `use cache` key derives from the serialised args, and a key
-        // passed as `undefined` is part of them.
-        ...(tagDocsBy !== undefined && { tagDocsBy }),
-        ...(emptyFallback !== undefined && { emptyFallback }),
-        ...(tagEmbedded !== undefined && { tagEmbedded }),
+        ...definedTagging({ tags, tagDocsBy, emptyFallback, tagEmbedded }),
       })
