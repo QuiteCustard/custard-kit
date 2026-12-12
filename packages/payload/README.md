@@ -38,6 +38,22 @@ shows on hover — this page is the map, not the reference.
 - `lexical-plain-text` — `lexicalPlainText` / `lexicalNodeText`: a rich text value as plain text,
   one block per line, for search indexes and excerpts
 
+### `cache/` — cached reads for Next's `'use cache'`
+
+- `site-payload` — `setSiteConfig` / `sitePayload`: hands the kit the site's Payload config once, for
+  reads that run where no Payload instance can be passed in. Call `setSiteConfig(config)` in a module
+  the root layout and every route handler import
+- `collection-by-where` — `collectionByWhere` (uncached `find` at depth 1), `cachedCollectionByWhere`
+  (tagged by `tags`, `tagDocsBy`, `emptyFallback` and `tagEmbedded`; nothing is attached implicitly)
+  and `draftAwareCollectionByWhere` (live in draft mode, cached otherwise; neither branch enforces
+  access, so every caller states its own filter)
+- `collection-by-id` — `collectionByID` (uncached `findByID` at depth 1; a missing doc is null unless
+  `disableErrors: false`) and `cachedCollectionByID` (tagged `<collection>_<id>`)
+- `embedded-doc-tags` — `embeddedDocTags`: `<collection>_<id>` for the docs populated at dotted paths,
+  through arrays and join `docs`
+- `tag-cache` — `tagCache`: tags the enclosing cache entry with any number of tags, past Next's 128
+  per `cacheTag` call
+
 ### `access/`
 
 - `anyone` — `anyone` / `anyoneFieldLevel` / `nobody`

@@ -5,6 +5,7 @@ import type {
   FieldAccess,
   FieldHook,
   PayloadRequest,
+  SanitizedConfig,
   TypedUser,
 } from 'payload'
 
@@ -98,6 +99,9 @@ export const requestFixture = (parts: {
 /** A payload instance carrying only the parts a helper under test reads. */
 export const payloadFixture = (parts: Record<string, unknown>): BasePayload =>
   parts as unknown as BasePayload
+
+/** A config to hand `setSiteConfig` where `getPayload` is mocked and never reads it. */
+export const siteConfigFixture = {} as unknown as SanitizedConfig
 
 /**
  * A `payload.db.drizzle` stand-in that answers `execute` from a queued list and records the SQL it
