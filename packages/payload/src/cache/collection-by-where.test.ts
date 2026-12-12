@@ -6,7 +6,7 @@ const cacheTag = vi.fn()
 const cacheLife = vi.fn()
 const find = vi.fn()
 
-vi.mock('next/cache', () => ({ cacheTag, cacheLife }))
+vi.mock('next/cache.js', () => ({ cacheTag, cacheLife }))
 vi.mock('payload', () => ({ getPayload: async () => ({ find }) }))
 
 const { setSiteConfig } = await import('./site-payload.js')

@@ -1,4 +1,4 @@
-import { cacheTag } from 'next/cache'
+import { cacheTag } from 'next/cache.js'
 
 // Next keeps the first 128 tags of one `cacheTag` call and drops the rest, so a long list goes in
 // as several calls.

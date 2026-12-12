@@ -1,18 +1,26 @@
 import {
   CollectionSlug,
   JoinQuery,
+  PaginatedDocs,
   PopulateType,
   Sort,
+  TransformCollectionWithSelect,
   TypedCollectionSelect,
   TypedLocale,
   Where,
 } from 'payload'
-import { cacheTag, cacheLife } from 'next/cache'
+import { cacheTag, cacheLife } from 'next/cache.js'
 import { embeddedDocTags, type EmbeddedTags } from './embedded-doc-tags.js'
 import { sitePayload } from './site-payload.js'
 import { tagCache } from './tag-cache.js'
 
 type SelectFromCollectionSlug<TSlug extends CollectionSlug> = TypedCollectionSelect[TSlug]
+
+// Stated, not inferred: an inferred return type is resolved when the kit builds, against Payload
+// with no generated collection types, and the declaration file would hand every site generic docs.
+type FoundDocs<TSlug extends CollectionSlug> = Promise<
+  PaginatedDocs<TransformCollectionWithSelect<TSlug, SelectFromCollectionSlug<TSlug>>>
+>
 
 export type CollectionByWhere<TSlug extends CollectionSlug> = {
   collection: TSlug
@@ -61,7 +69,7 @@ export const collectionByWhere = async <T extends CollectionSlug>({
   joins,
   populate,
   locale,
-}: CollectionByWhere<T>) => {
+}: CollectionByWhere<T>): FoundDocs<T> => {
   const payload = await sitePayload()
 
   return payload.find({
@@ -109,7 +117,7 @@ export const cachedCollectionByWhere = async <T extends CollectionSlug>({
   emptyFallback = true,
   tagEmbedded,
   ...args
-}: CollectionByWhere<T> & CacheTagging) => {
+}: CollectionByWhere<T> & CacheTagging): FoundDocs<T> => {
   'use cache'
 
   tagCache(tags)
@@ -149,7 +157,7 @@ export const draftAwareCollectionByWhere = async <T extends CollectionSlug>({
   emptyFallback,
   tagEmbedded,
   ...args
-}: CollectionByWhere<T> & CacheTagging) =>
+}: CollectionByWhere<T> & CacheTagging): FoundDocs<T> =>
   draft
     ? // The tagging options are destructured out of `args`: this branch spreads straight into
       // payload.find, where an unknown key would leak into the call.

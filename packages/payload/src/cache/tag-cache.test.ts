@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const cacheTag = vi.fn()
 
-vi.mock('next/cache', () => ({ cacheTag }))
+vi.mock('next/cache.js', () => ({ cacheTag }))
 
 const { tagCache } = await import('./tag-cache.js')
 

@@ -1,8 +1,21 @@
-import { CollectionSlug, DefaultDocumentIDType, TypedCollectionSelect, TypedLocale } from 'payload'
-import { cacheTag, cacheLife } from 'next/cache'
+import {
+  CollectionSlug,
+  DefaultDocumentIDType,
+  TransformCollectionWithSelect,
+  TypedCollectionSelect,
+  TypedLocale,
+} from 'payload'
+import { cacheTag, cacheLife } from 'next/cache.js'
 import { sitePayload } from './site-payload.js'
 
 type SelectFromCollectionSlug<TSlug extends CollectionSlug> = TypedCollectionSelect[TSlug]
+
+// Stated, not inferred: an inferred return type is resolved when the kit builds, against Payload
+// with no generated collection types, and the declaration file would hand every site generic docs.
+type FoundDoc<TSlug extends CollectionSlug> = Promise<TransformCollectionWithSelect<
+  TSlug,
+  SelectFromCollectionSlug<TSlug>
+> | null>
 
 export type CollectionByID<TSlug extends CollectionSlug> = {
   collection: TSlug
@@ -32,7 +45,7 @@ export const collectionByID = async <T extends CollectionSlug>({
   overrideAccess,
   disableErrors,
   locale,
-}: CollectionByID<T>) => {
+}: CollectionByID<T>): FoundDoc<T> => {
   const payload = await sitePayload()
   const options = { collection, id, select, depth: depth ?? 1, draft, overrideAccess, locale }
 
@@ -49,7 +62,9 @@ export const collectionByID = async <T extends CollectionSlug>({
 }
 
 /** Cached `collectionByID`, tagged `<collection>_<id>`. The args form the cache key. */
-export const cachedCollectionByID = async <T extends CollectionSlug>(args: CollectionByID<T>) => {
+export const cachedCollectionByID = async <T extends CollectionSlug>(
+  args: CollectionByID<T>,
+): FoundDoc<T> => {
   'use cache'
 
   cacheTag(`${args.collection}_${args.id}`)
