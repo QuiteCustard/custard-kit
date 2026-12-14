@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { field, filled, finite, list } from './read-json.js'
+import { field, filled, finite, list, listOf, numberOrNull } from './read-json.js'
 
 describe('field', () => {
   it("reads an object's property", () => {
@@ -42,5 +42,34 @@ describe('filled', () => {
     expect(filled('a')).toBe('a')
     expect(filled('')).toBeNull()
     expect(filled(1)).toBeNull()
+  })
+})
+
+describe('numberOrNull', () => {
+  it('keeps a real number and gives null otherwise', () => {
+    expect(numberOrNull(0)).toBe(0)
+    expect(numberOrNull(-1.5)).toBe(-1.5)
+    expect(numberOrNull(Number.NaN)).toBeNull()
+    expect(numberOrNull('1')).toBeNull()
+    expect(numberOrNull(undefined)).toBeNull()
+  })
+})
+
+describe('listOf', () => {
+  const evenNumber = (item: unknown): number | null =>
+    typeof item === 'number' && item % 2 === 0 ? item : null
+
+  it('keeps the items the parser reads, in order', () => {
+    expect(listOf([4, 1, 2, 'a', 6], evenNumber)).toEqual([4, 2, 6])
+  })
+
+  it('reads a value that is not an array as an empty list', () => {
+    expect(listOf({ 0: 2, length: 1 }, evenNumber)).toEqual([])
+    expect(listOf(null, evenNumber)).toEqual([])
+  })
+
+  // A parser may give a falsy item such as 0 or ''; only null means "left out".
+  it('keeps falsy items the parser reads', () => {
+    expect(listOf([0, '', false], (item) => item)).toEqual([0, '', false])
   })
 })

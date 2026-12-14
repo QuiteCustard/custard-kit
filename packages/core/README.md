@@ -44,7 +44,9 @@ Every module is a subpath export, so TypeScript needs `moduleResolution` set to 
 - `utils/cn` exports plain `cn` plus `createCn(config)` for a project whose `@theme` declares custom
   tokens tailwind-merge would otherwise misclassify.
 - `utils/read-json` reads parsed JSON one step at a time — `field(field(body, 'team'), 'name')` —
-  so a parser checks each value it reads instead of asserting the body's whole shape.
+  so a parser checks each value it reads instead of asserting the body's whole shape. From 0.6.0,
+  `numberOrNull(value)` keeps a finite number, and `listOf(value, parse)` keeps the items a parser
+  reads and leaves out the ones it gives null for.
 - `utils/held` is an in-memory cache for one server process (`createHeld({ maxEntries, keep })`):
   values held for the seconds each caller asks, concurrent loads of a key shared, and nothing
   written to a platform data cache that bills per write. On serverless each instance holds its own.

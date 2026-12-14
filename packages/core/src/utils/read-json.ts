@@ -17,3 +17,17 @@ export const finite = (value: unknown): value is number =>
 /** A non-empty string, or null for an empty one or anything else. */
 export const filled = (value: unknown): string | null =>
   typeof value === 'string' && value ? value : null
+
+/** `value` when it is a number that is neither NaN nor infinite, else null. */
+export const numberOrNull = (value: unknown): number | null => (finite(value) ? value : null)
+
+/**
+ * The items of `value` that `parse` reads, in order: an item `parse` gives null for is left out, and
+ * a value that is not an array gives an empty list.
+ */
+export const listOf = <T>(value: unknown, parse: (item: unknown) => T | null): T[] =>
+  list(value).flatMap((item) => {
+    const parsed = parse(item)
+
+    return parsed === null ? [] : [parsed]
+  })
