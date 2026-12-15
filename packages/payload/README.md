@@ -68,7 +68,7 @@ shows on hover — this page is the map, not the reference.
 
 - `strategy-user` — `strategyUser(payload, headers)`: who a request's headers sign in as, through
   Payload's auth strategies, without working out every collection's permissions as `payload.auth()`
-  does
+  does. Returns `TypedUser | null`, so the user is the site's generated type
 - `set-auth-cookie` — `setAuthCookie({auth, cookiePrefix, token})`: writes the session cookie into
   Next's cookie store with every flag from the auth collection's config, as Payload's `login` does.
   Needs `next`
@@ -112,7 +112,12 @@ Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-
   that back at COMMIT without an error), and from every await of the request's transaction once it
   has ended, so a late write never autocommits. `retryTransient` reruns database-only `work` on a
   refused lock wait (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s.
-  `hasDrizzleTransactions(payload)` says whether the adapter can run it
+  `hasDrizzleTransactions(payload)` says whether the adapter can run it.
+  `withTransactionSettings(adapter, { lock_timeout: '10s' })` wraps the site's database adapter so
+  every transaction begins with those settings (`set_config(name, value, true)`): Payload's own
+  `beginTransaction` and every `withTransaction`, and so the advisory locks, the sync lock and
+  `deleteManyWithVersions`. A joined caller's transaction is left as its owner set it. A
+  `lock_timeout` is what gives `retryTransient` a 55P03 to rerun
 - `transaction-db` — the drizzle handle bound to an open transaction, so raw SQL commits with the
   local-API writes around it instead of running on a separate connection
 - `sessions` — `appendUserSession`: a race-safe INSERT onto an auth collection's session array

@@ -1,8 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { sql } from 'drizzle-orm'
-import { APIError, createLocalReq, type BasePayload, type PayloadRequest } from 'payload'
+import { sql, type SQL } from 'drizzle-orm'
+import {
+  APIError,
+  createLocalReq,
+  type BasePayload,
+  type BeginTransaction,
+  type DatabaseAdapterObj,
+  type Payload,
+  type PayloadRequest,
+} from 'payload'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { sleep } from '@quitecustard/core/utils/sleep'
+import { transactionDb } from './transaction-db.js'
 
 // The Postgres adapter's augmentation of `payload.db` (`drizzle`, `sessions`), as in transaction-db.
 import type {} from '@payloadcms/db-vercel-postgres'
@@ -97,6 +106,81 @@ const transactionRequest = async (
   return createLocalReq({ req }, payload)
 }
 
+/**
+ * Postgres settings for the length of one transaction, by parameter name: `{ lock_timeout: '10s',
+ * idle_in_transaction_session_timeout: '60s' }`. Each is applied with `set_config(name, value,
+ * true)`, so it ends with the transaction and a pooled connection goes back without it.
+ */
+export type TransactionSettings = Readonly<Record<string, string>>
+
+// Keyed by the adapter instance `init` returns, which Payload keeps as `payload.db`.
+const adapterSettings = new WeakMap<object, TransactionSettings>()
+
+/** One statement applying every setting to the current transaction, or null for none. */
+const settingsSql = (settings: TransactionSettings | undefined): SQL | null => {
+  const entries = Object.entries(settings ?? {})
+
+  if (entries.length === 0) return null
+
+  const each = entries.map(([name, value]) => sql`set_config(${name}, ${value}, true)`)
+
+  return sql`SELECT ${sql.join(each, sql`, `)}`
+}
+
+/**
+ * The site's database adapter, applying `settings` as the first statement of every transaction
+ * on it: Payload's own (`beginTransaction`, which every Local API write opens), and every
+ * `withTransaction` (so `withAdvisoryLock`, `createSyncLock` and `deleteManyWithVersions` too).
+ * The values live here once for both. A `withTransaction` that joins a caller's transaction
+ * applies nothing: the transaction's owner applied them when it began.
+ *
+ * ```ts
+ * // payload.config.ts
+ * db: withTransactionSettings(vercelPostgresAdapter({ pool: { connectionString } }), {
+ *   lock_timeout: '10s',
+ *   idle_in_transaction_session_timeout: '60s',
+ * }),
+ * ```
+ *
+ * A `lock_timeout` is what turns a lock wait into a 55P03 that `withTransaction`'s
+ * `retryTransient` can rerun; without one a wait queues for as long as the holder holds. A
+ * setting Postgres refuses (an unknown name, a value out of range) fails every transaction at
+ * its first statement.
+ */
+export const withTransactionSettings = <Adapter extends DatabaseAdapterObj>(
+  adapter: Adapter,
+  settings: TransactionSettings,
+): Adapter => ({
+  ...adapter,
+  init: (args: { payload: Payload }) => {
+    const db = adapter.init(args)
+    const statement = settingsSql(settings)
+    const beginTransaction = db.beginTransaction.bind(db)
+
+    adapterSettings.set(db, settings)
+
+    if (!statement) return db
+
+    db.beginTransaction = async (options?: Parameters<BeginTransaction>[0]) => {
+      const transactionID = await beginTransaction(options)
+
+      if (transactionID == null) return transactionID
+
+      try {
+        await transactionDb(args.payload, transactionID).execute(statement)
+      } catch (error) {
+        await db.rollbackTransaction(transactionID)
+
+        throw error
+      }
+
+      return transactionID
+    }
+
+    return db
+  },
+})
+
 /** The adapter's drizzle handle and session registry, or null without either. */
 const drizzleAdapter = (payload: BasePayload) => {
   const { drizzle, sessions } = payload.db
@@ -123,6 +207,7 @@ const attempt = async <Result>(
   if (!adapter) throw new Error('withTransaction needs a Postgres adapter built on drizzle')
 
   const { drizzle, sessions } = adapter
+  const settings = settingsSql(adapterSettings.get(payload.db))
 
   // drizzle's own transaction rather than Payload's beginTransaction: Payload's commitTransaction
   // swallows a failed COMMIT, and drizzle rejects with it.
@@ -132,6 +217,8 @@ const attempt = async <Result>(
     sessions[id] = { db, resolve: refuseOwned, reject: refuseOwned }
 
     try {
+      if (settings) await db.execute(settings)
+
       const result = await work(await transactionRequest(payload, id, base))
 
       if (!sessions[id]) throw transactionEnded()
@@ -199,6 +286,9 @@ export type TransactionOptions = {
  * - the transaction's registry entry was removed before `work` returned, by a
  *   `commitTransaction` or `rollbackTransaction` call on its id;
  * - the COMMIT itself fails.
+ *
+ * A transaction of its own begins with the settings the adapter was given through
+ * `withTransactionSettings`, if any.
  *
  * Once the transaction has ended, every await of the request's `transactionID` throws, so a write
  * still holding the request (a floating promise, deferred work) fails instead of autocommitting on
