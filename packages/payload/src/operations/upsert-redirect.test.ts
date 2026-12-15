@@ -8,14 +8,24 @@ type Row = { id: number; from: string; to: unknown }
 const redirectsStore = (rows: Row[] = []) => {
   let nextId = Math.max(0, ...rows.map(({ id }) => id)) + 1
   const collections: string[] = []
+  const paginated: boolean[] = []
   const fromOf = (where: unknown): unknown =>
     typeof where === 'object' && where !== null && 'from' in where ? where.from : undefined
   const equalsOf = (clause: unknown): unknown =>
     typeof clause === 'object' && clause !== null && 'equals' in clause ? clause.equals : undefined
 
   const payload = {
-    find: async ({ collection, where }: { collection: string; where: unknown }) => {
+    find: async ({
+      collection,
+      pagination,
+      where,
+    }: {
+      collection: string
+      pagination?: boolean
+      where: unknown
+    }) => {
       collections.push(collection)
+      paginated.push(pagination !== false)
 
       return { docs: rows.filter((row) => row.from === equalsOf(fromOf(where))) }
     },
@@ -36,7 +46,7 @@ const redirectsStore = (rows: Row[] = []) => {
     },
   }
 
-  return { rows, collections, req: requestFixture({ payload }) }
+  return { rows, collections, paginated, req: requestFixture({ payload }) }
 }
 
 const reference = (relationTo: string, value: unknown) => ({
@@ -56,6 +66,28 @@ describe('upsertRedirect', () => {
     })
 
     expect(rows).toEqual([{ id: 1, from: '/teams/old', to: reference('teams', 7) }])
+  })
+
+  // A paginated find also runs a count query, which no lookup here reads.
+  it('looks rows up without pagination', async () => {
+    const { paginated, req } = redirectsStore([
+      { id: 4, from: '/teams/old', to: reference('teams', 2) },
+    ])
+
+    await upsertRedirect({
+      from: '/teams/old',
+      current: '/teams/new',
+      to: { relationTo: 'teams', value: 7 },
+      req,
+    })
+    await upsertRedirect({
+      from: '/teams/new',
+      current: '/teams/new',
+      to: { relationTo: 'teams', value: 7 },
+      req,
+    })
+
+    expect(paginated).toEqual([false, false, false])
   })
 
   it('repoints a row already at the old address instead of adding another', async () => {

@@ -105,6 +105,7 @@ export const upsertRedirect = async ({
     collection: redirects,
     where: { from: { equals: from } },
     limit: 1,
+    pagination: false,
     depth: 0,
     req,
   })

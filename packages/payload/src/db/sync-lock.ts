@@ -3,6 +3,8 @@ import { sql } from 'drizzle-orm'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { advisoryLockSql } from './advisory-lock.js'
 import { rowCount } from './sql-result.js'
+import { transactionDb } from './transaction-db.js'
+import { withTransaction } from './transaction.js'
 
 const defaultStaleMs = 60 * 60 * 1000
 
@@ -96,7 +98,9 @@ export const createSyncLock = ({
     // UPDATE retried inside it: whoever lost the race to seed finds the row on the retry. Losing the
     // lock therefore costs two extra statements - the advisory lock and the retry - plus a read of
     // the global, against the one statement an uncontended claim returns on.
-    return await payload.db.drizzle.transaction(async (tx) => {
+    return await withTransaction(payload, async (req) => {
+      const tx = transactionDb(payload, await req.transactionID)
+
       await tx.execute(advisoryLockSql(slug))
 
       const retry = await tx.execute(sql`
@@ -107,13 +111,14 @@ export const createSyncLock = ({
 
       if (rowCount(retry) > 0) return null
 
-      const lock = readLock(await payload.findGlobal({ slug }))
+      const lock = readLock(await payload.findGlobal({ slug, req }))
 
       if (lock.isRunning && !isStale(lock.startedAt)) return { startedBy: lock.startedBy }
 
       await payload.updateGlobal({
         slug,
         data: { isRunning: true, startedBy, startedAt: new Date().toISOString() },
+        req,
       })
 
       return null

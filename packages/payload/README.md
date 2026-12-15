@@ -64,6 +64,15 @@ shows on hover — this page is the map, not the reference.
   three field-access argument shapes; takes a `getUserId` resolver for a project with more than one
   auth collection
 
+### `auth/` — sessions outside Payload's own login
+
+- `strategy-user` — `strategyUser(payload, headers)`: who a request's headers sign in as, through
+  Payload's auth strategies, without working out every collection's permissions as `payload.auth()`
+  does
+- `set-auth-cookie` — `setAuthCookie({auth, cookiePrefix, token})`: writes the session cookie into
+  Next's cookie store with every flag from the auth collection's config, as Payload's `login` does.
+  Needs `next`
+
 ### `admin/` — client components for Payload's admin
 
 Referenced by import path from a field's `admin.components`, as Payload's import map resolves them
@@ -97,20 +106,29 @@ collections must not receive one.
 
 Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-orm` peers.
 
+- `transaction` — `withTransaction(payload, work, {req, retryTransient, retryDeadline})`: runs
+  `work` in one transaction on a request of its own, or in the caller's when `req` holds one. Throws
+  instead of reporting success when a statement inside `work` failed and was caught (Postgres rolls
+  that back at COMMIT without an error), and from every await of the request's transaction once it
+  has ended, so a late write never autocommits. `retryTransient` reruns database-only `work` on a
+  refused lock wait (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s.
+  `hasDrizzleTransactions(payload)` says whether the adapter can run it
 - `transaction-db` — the drizzle handle bound to an open transaction, so raw SQL commits with the
   local-API writes around it instead of running on a separate connection
 - `sessions` — `appendUserSession`: a race-safe INSERT onto an auth collection's session array
 - `advisory-lock` — Postgres advisory locks on a named key (`team-record:12`):
   `holdAdvisoryLock(payload, transactionID, key)` on the caller's transaction,
-  `withAdvisoryLock(payload, key, run)` in a transaction of its own that retries a busy lock and
-  is handed to `run` (`req: { transactionID }` keeps `run`'s work on the lock's connection),
+  `withAdvisoryLock(payload, key, run)` in a `withTransaction` transaction of its own that retries
+  a busy lock and is handed to `run` as its request id (`req: { transactionID }` keeps `run`'s work
+  on the lock's connection; `await transactionID` gives `transactionDb` its plain id),
   `withAdvisoryLocks(payload, keys, run)`, the same for a set of keys taken in sorted order, and
   `advisoryLockSql(key)` for a raw drizzle transaction
 - `sync-lock` — `createSyncLock({slug, table, staleMs})`: single-flight locking for a long job, as a
   conditional UPDATE rather than a read-then-write
 - `orphan-cleanup` — `findDeletableIds`, with guard rails that refuse rather than return everything,
   and `fkTablesReferencing`, the foreign-key reflection it is built on
-- `delete-many-with-versions` — bulk delete that also purges the version snapshots the FK leaves behind
+- `delete-many-with-versions` — bulk delete that also purges the version snapshots the FK leaves behind,
+  both in one `withTransaction` transaction (the caller's when `req` holds one)
 - `sql-result` — `resultRows` / `rowCount` across driver response shapes
 - `external-ref` — provenance fields plus the partial-unique index that lets an importer upsert on
   `(source, id)` instead of duplicating docs on every run, and per-parent slug uniqueness for

@@ -20,6 +20,22 @@ export const databaseUrl = readDatabaseUrl()
 const localHosts = ['localhost', '127.0.0.1']
 
 /**
+ * A sanitised config with no collections, on a Postgres adapter that connects only once
+ * `getPayload` initialises it: what `createLocalReq` reads, for a test that fakes the database.
+ */
+export const testConfig = async (connectionString = 'postgres://localhost/unused') =>
+  await buildConfig({
+    db: vercelPostgresAdapter({
+      pool: { connectionString },
+      push: false,
+      disableCreateDatabase: true,
+    }),
+    secret: 'custard-kit-database-tests',
+    telemetry: false,
+    typescript: { autoGenerate: false },
+  })
+
+/**
  * Payload on the local test Postgres, with no collections of its own, no schema push and no
  * database creation: a real pool and real transactions for helpers that need no tables. Refuses a
  * host that is not local.
@@ -34,16 +50,5 @@ export const startTestPayload = async (): Promise<BasePayload> => {
 
   console.info(`database tests: connecting to ${url.host}${url.pathname}`)
 
-  const config = await buildConfig({
-    db: vercelPostgresAdapter({
-      pool: { connectionString: databaseUrl },
-      push: false,
-      disableCreateDatabase: true,
-    }),
-    secret: 'custard-kit-database-tests',
-    telemetry: false,
-    typescript: { autoGenerate: false },
-  })
-
-  return getPayload({ config, disableOnInit: true })
+  return getPayload({ config: await testConfig(databaseUrl), disableOnInit: true })
 }

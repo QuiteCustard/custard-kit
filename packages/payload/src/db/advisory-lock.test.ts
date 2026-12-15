@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
-import type { BasePayload } from 'payload'
+import { initTransaction, type BasePayload, type SanitizedConfig } from 'payload'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import {
@@ -12,25 +12,86 @@ import {
 } from './advisory-lock.js'
 import { resultRows } from './sql-result.js'
 import { transactionDb } from './transaction-db.js'
-import { databaseUrl, startTestPayload } from '@quitecustard/payload/database.fixture.js'
-import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
+import {
+  databaseUrl,
+  startTestPayload,
+  testConfig,
+} from '@quitecustard/payload/database.fixture.js'
+import {
+  fakeDrizzle,
+  payloadFixture,
+  requestFixture,
+} from '@quitecustard/payload/payload.fixture.js'
 
-const lockPayload = (responses: unknown[], transactions = true) => {
+let config: SanitizedConfig
+
+beforeAll(async () => {
+  config = await testConfig()
+})
+
+const commitFailure = Object.assign(new Error('could not serialize access'), { code: '40001' })
+
+/**
+ * A Payload on a fake drizzle: `transaction` runs its callback on a handle answering from
+ * `responses` and records how it ended, and `sessions` holds one open transaction, 7, on that
+ * handle. `failures` maps a statement's position on that handle (from 1) to the error it throws.
+ * With `transactions: false` the adapter has no drizzle at all.
+ */
+const lockPayload = (
+  responses: unknown[],
+  {
+    transactions = true,
+    commitFails = false,
+    failures = new Map<number, Error>(),
+  }: { transactions?: boolean; commitFails?: boolean; failures?: Map<number, Error> } = {},
+) => {
   const root = fakeDrizzle([])
   const session = fakeDrizzle(responses)
   const ended: string[] = []
+  const begun: number[] = []
+  let statements = 0
+
+  const execute = async (query: unknown) => {
+    const failure = failures.get(++statements)
+
+    if (failure) throw failure
+
+    return await session.drizzle.execute(query)
+  }
+
+  const transaction = async <T>(
+    work: (tx: { execute: typeof execute }) => Promise<T>,
+  ): Promise<T> => {
+    begun.push(Date.now())
+
+    let result: T
+
+    try {
+      result = await work({ execute })
+    } catch (error) {
+      ended.push('rollback')
+
+      throw error
+    }
+
+    if (commitFails) throw commitFailure
+
+    ended.push('commit')
+
+    return result
+  }
 
   const payload = payloadFixture({
-    db: {
-      drizzle: root.drizzle,
-      sessions: { 7: { db: session.drizzle } },
-      beginTransaction: () => Promise.resolve(transactions ? 7 : null),
-      commitTransaction: () => Promise.resolve(ended.push('commit')),
-      rollbackTransaction: () => Promise.resolve(ended.push('rollback')),
-    },
+    config,
+    db: transactions
+      ? {
+          drizzle: { execute: root.drizzle.execute, transaction },
+          sessions: { 7: { db: session.drizzle } },
+        }
+      : {},
   })
 
-  return { payload, root, session, ended }
+  return { payload, root, session, ended, begun }
 }
 
 const free = { rows: [{ acquired: true }] }
@@ -56,6 +117,17 @@ const statement = (chunks: unknown) => {
 }
 
 const blockingLock = 'SELECT pg_advisory_xact_lock(hashtextextended($, 0))'
+const tryLock = 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired'
+
+/** Every statement a fake session received, parsed. */
+const sent = (session: ReturnType<typeof fakeDrizzle>) =>
+  session.statements.map((text) => statement(JSON.parse(text)))
+
+/** The key each try-lock statement a fake session received was bound to, in order. */
+const lockedKeys = (session: ReturnType<typeof fakeDrizzle>) =>
+  sent(session)
+    .filter((each) => each.text === tryLock)
+    .map((each) => each.params[0])
 
 describe('advisoryLockSql', () => {
   // A key inlined into the text instead of bound would be an injection point.
@@ -74,9 +146,7 @@ describe('holdAdvisoryLock', () => {
     await holdAdvisoryLock(payload, 7, 'reward:win:1')
 
     expect(root.calls()).toBe(0)
-    expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual([
-      { text: blockingLock, params: ['reward:win:1'] },
-    ])
+    expect(sent(session)).toEqual([{ text: blockingLock, params: ['reward:win:1'] }])
   })
 
   // On the pooled root handle the statement autocommits, so the lock is gone before the guarded
@@ -101,20 +171,25 @@ describe('withAdvisoryLock', () => {
 
   // The same hash of the same key as holdAdvisoryLock, so the two exclude each other.
   it('tries the lock on its own transaction, then runs and commits when it is free', async () => {
-    const { payload, session, ended } = lockPayload([free])
-    const run = vi.fn<(transactionID: LockTransaction) => Promise<string>>(() =>
-      Promise.resolve('done'),
-    )
+    const { payload, root, session, ended } = lockPayload([free])
+    const handed: unknown[] = []
 
-    await expect(withAdvisoryLock(payload, 'k', run)).resolves.toBe('done')
-    // `run` gets the lock's transaction, to do its own work on the same connection.
-    expect(run.mock.calls).toEqual([[7]])
-    expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual([
-      {
-        text: 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired',
-        params: ['k'],
-      },
+    const result = withAdvisoryLock(payload, 'k', async (transactionID) => {
+      const id = await transactionID
+
+      handed.push(id, id == null ? undefined : payload.db.sessions?.[id])
+
+      return 'done'
+    })
+
+    await expect(result).resolves.toBe('done')
+    // `run` gets the lock's transaction, open while it runs, to do its own work on it.
+    expect(handed).toEqual([expect.any(String), expect.anything()])
+    expect(sent(session)).toEqual([
+      { text: tryLock, params: ['k'] },
+      { text: 'SELECT 1', params: [] },
     ])
+    expect(root.calls()).toBe(0)
     expect(ended).toEqual(['commit'])
   })
 
@@ -129,6 +204,7 @@ describe('withAdvisoryLock', () => {
     await expect(result).resolves.toBe('done')
     expect(run).toHaveBeenCalledTimes(1)
     expect(ended).toEqual(['rollback', 'rollback', 'commit'])
+    expect(payload.db.sessions).toEqual({ 7: expect.anything() })
   })
 
   it('gives up after two minutes of a held lock', async () => {
@@ -150,8 +226,67 @@ describe('withAdvisoryLock', () => {
     expect(ended).toEqual(['rollback'])
   })
 
-  it('runs unlocked when the adapter has no transactions', async () => {
-    const { payload, session } = lockPayload([], false)
+  // Postgres answers COMMIT on a transaction a failed statement aborted with ROLLBACK and no
+  // error, so `run` catching the failure would otherwise report success with nothing saved.
+  it('throws and commits nothing when a statement failed and run caught it', async () => {
+    const divided = Object.assign(new Error('division by zero'), { code: '22012' })
+    const aborted = Object.assign(new Error('current transaction is aborted'), { code: '25P02' })
+    const { payload, ended } = lockPayload([free], {
+      failures: new Map([
+        [2, divided],
+        [3, aborted],
+      ]),
+    })
+
+    const outcome = withAdvisoryLock(payload, 'k', async (transactionID) => {
+      await transactionDb(payload, await transactionID)
+        .execute(sql`SELECT 1 / 0`)
+        .catch(() => null)
+    })
+
+    await expect(outcome).rejects.toBe(aborted)
+    expect(ended).toEqual(['rollback'])
+  })
+
+  it('throws a failed COMMIT', async () => {
+    const { payload } = lockPayload([free], { commitFails: true })
+
+    await expect(withAdvisoryLock(payload, 'k', () => Promise.resolve('done'))).rejects.toBe(
+      commitFailure,
+    )
+  })
+
+  // A plain id would let a write still holding it after the end fall back to the pool and
+  // autocommit, outside the lock.
+  it('hands run an id every await of which throws once the lock’s transaction has ended', async () => {
+    const { payload } = lockPayload([free])
+    let held: LockTransaction = null
+
+    await withAdvisoryLock(payload, 'k', async (transactionID) => {
+      held = transactionID
+    })
+
+    await expect(Promise.resolve(held)).rejects.toMatchObject({ status: 503 })
+    await expect(
+      initTransaction(requestFixture({ transactionID: held ?? undefined })),
+    ).rejects.toMatchObject({ status: 503 })
+  })
+
+  // A Promise id is how Payload tells a caller-owned transaction from its own: a Local API call
+  // handed it joins the lock's transaction and leaves the commit to the lock.
+  it('hands run an id Payload treats as its caller’s', async () => {
+    const { payload } = lockPayload([free])
+
+    await withAdvisoryLock(payload, 'k', async (transactionID) => {
+      const req = requestFixture({ payload, transactionID: transactionID ?? undefined })
+
+      expect(transactionID).toBeInstanceOf(Promise)
+      await expect(initTransaction(req)).resolves.toBe(false)
+    })
+  })
+
+  it('runs unlocked when the adapter has no drizzle transactions', async () => {
+    const { payload, session } = lockPayload([], { transactions: false })
     const run = vi.fn<(transactionID: LockTransaction) => Promise<number>>(() => Promise.resolve(1))
 
     await expect(withAdvisoryLock(payload, 'k', run)).resolves.toBe(1)
@@ -159,10 +294,6 @@ describe('withAdvisoryLock', () => {
     expect(session.calls()).toBe(0)
   })
 })
-
-/** The key each try-lock statement a fake session received was bound to, in order. */
-const lockedKeys = (session: ReturnType<typeof fakeDrizzle>) =>
-  session.statements.map((sent) => statement(JSON.parse(sent)).params[0])
 
 describe('withAdvisoryLocks', () => {
   beforeEach(() => {
@@ -183,13 +314,9 @@ describe('withAdvisoryLocks', () => {
     )
 
     await expect(withAdvisoryLocks(payload, ['b', 'c', 'a', 'b'], run)).resolves.toBe('done')
-    expect(run.mock.calls).toEqual([[7]])
-    expect(session.statements.map((sent) => statement(JSON.parse(sent)))).toEqual(
-      ['a', 'b', 'c'].map((key) => ({
-        text: 'SELECT pg_try_advisory_xact_lock(hashtextextended($, 0)) AS acquired',
-        params: [key],
-      })),
-    )
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0]?.[0]).toBeInstanceOf(Promise)
+    expect(lockedKeys(session)).toEqual(['a', 'b', 'c'])
     expect(ended).toEqual(['commit'])
   })
 
@@ -219,22 +346,14 @@ describe('withAdvisoryLocks', () => {
   it('backs off from 50ms, doubling to a 2s cap, plus up to 50ms of jitter', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.5)
 
-    const { payload } = lockPayload([...Array.from({ length: 8 }, () => busy), free])
+    const { payload, begun } = lockPayload([...Array.from({ length: 8 }, () => busy), free])
     const start = Date.now()
-    const startedAt: number[] = []
-
-    vi.spyOn(payload.db, 'beginTransaction').mockImplementation(() => {
-      startedAt.push(Date.now() - start)
-
-      return Promise.resolve(7)
-    })
-
     const result = withAdvisoryLocks(payload, ['a'], () => Promise.resolve('done'))
 
     await vi.runAllTimersAsync()
 
     await expect(result).resolves.toBe('done')
-    expect(startedAt).toEqual([0, 75, 200, 425, 850, 1675, 3300, 5325, 7350])
+    expect(begun.map((at) => at - start)).toEqual([0, 75, 200, 425, 850, 1675, 3300, 5325, 7350])
   })
 
   it('gives up after two minutes with withAdvisoryLock’s error, naming the busy key', async () => {
@@ -256,8 +375,6 @@ describe('withAdvisoryLocks', () => {
   it('retries up to the two-minute mark, and not at it', async () => {
     const early = lockPayload([busy, busy])
     const onTime = lockPayload([busy, busy])
-    const earlyBegin = vi.spyOn(early.payload.db, 'beginTransaction')
-    const onTimeBegin = vi.spyOn(onTime.payload.db, 'beginTransaction')
     const run = () => Promise.resolve('done')
     const earlyRefused = expect(withAdvisoryLocks(early.payload, ['k'], run)).rejects.toThrow(
       /"k" still held/,
@@ -274,8 +391,8 @@ describe('withAdvisoryLocks', () => {
     vi.setSystemTime(Date.now() + 120_000)
     await vi.runAllTimersAsync()
     await onTimeRefused
-    expect(earlyBegin).toHaveBeenCalledTimes(2)
-    expect(onTimeBegin).toHaveBeenCalledTimes(1)
+    expect(early.begun).toHaveLength(2)
+    expect(onTime.begun).toHaveLength(1)
   })
 
   it('rolls back and rethrows when run throws', async () => {
@@ -288,8 +405,19 @@ describe('withAdvisoryLocks', () => {
     expect(ended).toEqual(['rollback'])
   })
 
-  it('runs unlocked when the adapter has no transactions', async () => {
-    const { payload, session } = lockPayload([], false)
+  it('throws an error from the try-lock itself, without retrying', async () => {
+    const failure = new Error('connection lost')
+    const { payload, ended, begun } = lockPayload([], { failures: new Map([[1, failure]]) })
+    const run = vi.fn(() => Promise.resolve('done'))
+
+    await expect(withAdvisoryLocks(payload, ['a'], run)).rejects.toBe(failure)
+    expect(run).not.toHaveBeenCalled()
+    expect(begun).toHaveLength(1)
+    expect(ended).toEqual(['rollback'])
+  })
+
+  it('runs unlocked when the adapter has no drizzle transactions', async () => {
+    const { payload, session } = lockPayload([], { transactions: false })
     const run = vi.fn<(transactionID: LockTransaction) => Promise<number>>(() => Promise.resolve(1))
 
     await expect(withAdvisoryLocks(payload, ['a', 'b'], run)).resolves.toBe(1)
@@ -301,7 +429,7 @@ describe('withAdvisoryLocks', () => {
     const { payload, session, ended } = lockPayload([])
 
     await expect(withAdvisoryLocks(payload, [], () => Promise.resolve(1))).resolves.toBe(1)
-    expect(session.calls()).toBe(0)
+    expect(lockedKeys(session)).toEqual([])
     expect(ended).toEqual(['commit'])
   })
 })
@@ -309,18 +437,36 @@ describe('withAdvisoryLocks', () => {
 describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
   let payload: BasePayload
 
-  // Keys of this run only, so a parallel run against the same database never meets them.
+  // Keys and a table of this run only, so a parallel run against the same database never meets
+  // them.
   const prefix = `custard-kit-test:${randomUUID()}:`
   const key = (name: string) => prefix + name
+  const table = sql.raw(`"custard_kit_test_${randomUUID().replaceAll('-', '_')}"`)
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
   beforeAll(async () => {
     payload = await startTestPayload()
+    await payload.db.drizzle.execute(sql`CREATE TABLE ${table} (label text NOT NULL)`)
   })
 
   afterAll(async () => {
+    await payload.db.drizzle.execute(sql`DROP TABLE IF EXISTS ${table}`)
     await payload.destroy()
   })
+
+  afterEach(async () => {
+    await payload.db.drizzle.execute(sql`DELETE FROM ${table}`)
+  })
+
+  const savedRows = async () =>
+    resultRows(
+      await payload.db.drizzle.execute(sql`SELECT label FROM ${table} ORDER BY label`),
+    ).map((row) => (isRecord(row) ? row.label : null))
+
+  const insert = async (transactionID: LockTransaction, label: string) =>
+    await transactionDb(payload, await transactionID).execute(
+      sql`INSERT INTO ${table} (label) VALUES (${label})`,
+    )
 
   /** Whether another connection could take the key now: an autocommit try-lock, released at once. */
   const isFree = async (name: string) => {
@@ -395,7 +541,7 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
   it('hands run the transaction holding the locks', async () => {
     const heldOn = async (transactionID: LockTransaction) => {
       const [row] = resultRows(
-        await transactionDb(payload, transactionID).execute(
+        await transactionDb(payload, await transactionID).execute(
           sql`SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()`,
         ),
       )
@@ -405,6 +551,41 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
 
     await expect(withAdvisoryLock(payload, key('t'), heldOn)).resolves.toBe(1)
     await expect(withAdvisoryLocks(payload, [key('t'), key('u')], heldOn)).resolves.toBe(2)
+  })
+
+  it('commits run’s writes on the lock’s transaction', async () => {
+    await withAdvisoryLock(payload, key('c'), (transactionID) => insert(transactionID, 'a'))
+
+    expect(await savedRows()).toEqual(['a'])
+  })
+
+  it('throws and commits nothing when a statement failed and run caught it', async () => {
+    const outcome = withAdvisoryLock(payload, key('f'), async (transactionID) => {
+      await insert(transactionID, 'a')
+      await transactionDb(payload, await transactionID)
+        .execute(sql`SELECT 1 / 0`)
+        .catch(() => null)
+    })
+
+    await expect(outcome).rejects.toSatisfy(
+      (error: unknown) =>
+        isRecord(error) &&
+        (error.code === '25P02' || (isRecord(error.cause) && error.cause.code === '25P02')),
+    )
+    expect(await savedRows()).toEqual([])
+    expect(await isFree('f')).toBe(true)
+  })
+
+  it('refuses a write through the handed id once the lock’s transaction has ended', async () => {
+    let held: LockTransaction = null
+
+    await withAdvisoryLock(payload, key('l'), async (transactionID) => {
+      held = transactionID
+      await insert(transactionID, 'a')
+    })
+
+    await expect(insert(held, 'late')).rejects.toMatchObject({ status: 503 })
+    expect(await savedRows()).toEqual(['a'])
   })
 
   it('locks a repeated key once, and releases it', async () => {

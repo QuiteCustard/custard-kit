@@ -53,7 +53,7 @@ for package contents and consumption options.
   automatically importable as `@quitecustard/<pkg>/<path>`.
 - Modules live in folders, and the folder is part of the import path: `core` groups by kind
   (`format` `media` `url` `utils`), `services` by vendor (`discord` `steam` `startgg` `twitch`
-  `ocr`), `payload` by concern (`access` `admin` `db` `documents` `errors` `fields` `operations`; `admin`
+  `ocr`), `payload` by concern (`access` `admin` `auth` `cache` `db` `documents` `errors` `fields` `operations`; `admin`
   holds `'use client'` components the admin renders by import path), `react` by kind
   (`hooks`). `services/discord` splits once more by job (`interactions` `bot` `rest` `testing`
   `ids`), and those subfolders import each other. The other vendor folders stay flat until one

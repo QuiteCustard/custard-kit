@@ -1,6 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SanitizedConfig } from 'payload'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSyncLock } from './sync-lock.js'
+import { testConfig } from '@quitecustard/payload/database.fixture.js'
 import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
+
+let config: SanitizedConfig
+
+beforeAll(async () => {
+  config = await testConfig()
+})
 
 const now = new Date('2026-08-21T12:00:00.000Z')
 
@@ -10,16 +18,18 @@ const notClaimed = { rowCount: 0 }
 const lockPayload = (
   responses: unknown[],
   global: unknown = null,
-  onUpdate?: (data: unknown) => void,
+  onUpdate?: (data: unknown, transactionID: unknown) => void,
 ) => {
   const fake = fakeDrizzle(responses)
 
   const payload = payloadFixture({
-    db: { drizzle: fake.drizzle },
+    config,
+    db: { drizzle: fake.drizzle, sessions: {} },
     findGlobal: () => Promise.resolve(global),
-    updateGlobal: ({ data }: { data: unknown }) => {
-      onUpdate?.(data)
-      return Promise.resolve(data)
+    updateGlobal: async ({ data, req }: { data: unknown; req?: { transactionID?: unknown } }) => {
+      onUpdate?.(data, await req?.transactionID)
+
+      return data
     },
   })
 
@@ -49,8 +59,8 @@ describe('acquire', () => {
   })
 
   // The fallback path issues the advisory lock, then retries the same UPDATE, before falling back
-  // to the read-then-write seed.
-  const fallback = (retry: unknown) => [notClaimed, { rows: [] }, retry]
+  // to the read-then-write seed. withTransaction's `SELECT 1` closes it.
+  const fallback = (retry: unknown) => [notClaimed, { rows: [] }, retry, { rows: [] }]
 
   it('reports who holds a lock it could not claim', async () => {
     const { payload } = lockPayload(fallback(notClaimed), {
@@ -77,7 +87,7 @@ describe('acquire', () => {
     await createSyncLock().acquire(payload, 'runner-2')
 
     expect(fake.statements.join(' ')).toContain('pg_advisory_xact_lock')
-    expect(fake.calls()).toBe(3)
+    expect(fake.calls()).toBe(4)
   })
 
   // Payload creates a global's row lazily on first write, so before the first-ever run there is
@@ -90,6 +100,44 @@ describe('acquire', () => {
 
     await expect(createSyncLock().acquire(payload, 'runner-1')).resolves.toBeNull()
     expect(seeded).toMatchObject({ isRunning: true, startedBy: 'runner-1' })
+  })
+
+  // Without the transaction's request the seed autocommits on the pool, outside the transaction
+  // holding the advisory lock.
+  it('seeds the row on the advisory lock’s transaction', async () => {
+    let seededOn: unknown = null
+    const { payload } = lockPayload(fallback(notClaimed), null, (_data, transactionID) => {
+      seededOn = transactionID
+    })
+
+    await createSyncLock().acquire(payload, 'runner-1')
+
+    expect(seededOn).toEqual(expect.any(String))
+  })
+
+  // Postgres answers COMMIT on an aborted transaction with ROLLBACK and no error, so a claim whose
+  // transaction aborted must not report success.
+  it('throws when its transaction aborted before the commit', async () => {
+    const fake = fakeDrizzle([notClaimed, { rows: [] }, claimed])
+    const aborted = Object.assign(new Error('current transaction is aborted'), { code: '25P02' })
+    let call = 0
+
+    const execute = (query: unknown) =>
+      ++call === 3 ? Promise.reject(aborted) : fake.drizzle.execute(query)
+
+    const payload = payloadFixture({
+      config,
+      db: {
+        sessions: {},
+        drizzle: {
+          execute: fake.drizzle.execute,
+          transaction: <T>(work: (tx: { execute: typeof execute }) => Promise<T>) =>
+            work({ execute }),
+        },
+      },
+    })
+
+    await expect(createSyncLock().acquire(payload, 'runner-1')).rejects.toBe(aborted)
   })
 
   // Seeding is a read-then-write, which two concurrent first-ever callers could both pass through.

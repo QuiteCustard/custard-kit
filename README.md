@@ -39,7 +39,7 @@ Notes:
 
 Helpers generic over any Payload v3 project. Peer deps: `payload` (required),
 `@payloadcms/drizzle` + `drizzle-orm` (optional — only `db/`), `next` (optional — only
-`operations/after-response` and `operations/accent-colour-hook`) and `@payloadcms/ui` + `react`
+`operations/after-response`, `operations/accent-colour-hook`, `auth/set-auth-cookie` and `cache/`) and `@payloadcms/ui` + `react`
 (optional — only `admin/`).
 Payload's module augmentation means the consumer's generated types flow through
 `CollectionSlug`-generic helpers automatically.
@@ -47,6 +47,8 @@ Payload's module augmentation means the consumer's generated types flow through
 - `documents/` — relation narrowing, localised reads, the published clause, version config, rich
   text as plain text
 - `access/` — anyone/nobody, role gates, the self check across Payload's three field-access shapes
+- `auth/` — who a request signs in as without the permissions pass, and the session cookie written
+  the way Payload's login writes it
 - `admin/` — client components for Payload's admin: a colour picker that can be cleared
 - `fields/` — field and admin-config factories: link, hero, owner, SEO tab, colour, phone, height,
   size, spacing, layout, media-content. The colour fields render `admin/colour-picker` by default;

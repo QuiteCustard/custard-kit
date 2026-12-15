@@ -1,5 +1,5 @@
-import { commitTransaction, initTransaction, killTransaction } from 'payload'
 import type { CollectionSlug, Payload, PayloadRequest } from 'payload'
+import { hasDrizzleTransactions, withTransaction } from './transaction.js'
 
 /**
  * Bulk-deletes rows AND their draft-version snapshots.
@@ -11,9 +11,12 @@ import type { CollectionSlug, Payload, PayloadRequest } from 'payload'
  *
  * Only for the raw DB path - a cascade's bulk delete, a migration or a script - where no hooks
  * fire; `payload.delete` already purges a doc's versions itself. Versions go first, then the main
- * rows. Passing `req` runs both inside the caller's already-open transaction; omitting it opens and
- * commits (or rolls back) one of its own, on adapters that support transactions. On a version-free
- * collection this is exactly `db.deleteMany`.
+ * rows, both in one `withTransaction` transaction: the caller's when `req` holds an open one (its
+ * owner commits or rolls it back), otherwise one of its own that commits once both deletes land.
+ * Throws, committing nothing, when either delete fails, when a statement failed even though the
+ * adapter caught it, when the COMMIT fails, and when `req` names a transaction that has ended.
+ * Without drizzle transactions (a non-Postgres adapter) both deletes run on `req` as they are. On a
+ * version-free collection this is exactly `db.deleteMany`.
  */
 export const deleteManyWithVersions = async ({
   payload,
@@ -28,19 +31,14 @@ export const deleteManyWithVersions = async ({
 }): Promise<void> => {
   if (ids.length === 0) return
 
-  const ownReq: Partial<PayloadRequest> & { payload: Payload } = req ?? { payload }
-  const ownsTransaction = req ? false : await initTransaction(ownReq)
+  const purge = async (on: Partial<PayloadRequest>) => {
+    if (payload.collections[collection]?.config.versions)
+      await payload.db.deleteVersions({ collection, where: { parent: { in: ids } }, req: on })
 
-  try {
-    if (payload.collections[collection]?.config.versions) {
-      await payload.db.deleteVersions({ collection, where: { parent: { in: ids } }, req: ownReq })
-    }
-
-    await payload.db.deleteMany({ collection, where: { id: { in: ids } }, req: ownReq })
-
-    if (ownsTransaction) await commitTransaction(ownReq)
-  } catch (error) {
-    if (ownsTransaction) await killTransaction(ownReq)
-    throw error
+    await payload.db.deleteMany({ collection, where: { id: { in: ids } }, req: on })
   }
+
+  if (!hasDrizzleTransactions(payload)) return await purge(req ?? { payload })
+
+  await withTransaction(payload, purge, { req })
 }

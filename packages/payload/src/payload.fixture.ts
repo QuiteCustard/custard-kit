@@ -5,6 +5,7 @@ import type {
   FieldAccess,
   FieldHook,
   PayloadRequest,
+  SanitizedCollectionConfig,
   SanitizedConfig,
   TypedUser,
 } from 'payload'
@@ -99,6 +100,16 @@ export const requestFixture = (parts: {
 /** A payload instance carrying only the parts a helper under test reads. */
 export const payloadFixture = (parts: Record<string, unknown>): BasePayload =>
   parts as unknown as BasePayload
+
+/**
+ * An auth collection's sanitised `auth` config carrying only what Payload's cookie writer reads:
+ * the cookie flags and the token lifetime in seconds.
+ */
+export const authConfigFixture = (
+  cookies: { sameSite?: 'Lax' | 'None' | 'Strict' | boolean; secure?: boolean; domain?: string },
+  tokenExpiration: number,
+): SanitizedCollectionConfig['auth'] =>
+  ({ cookies, tokenExpiration }) as unknown as SanitizedCollectionConfig['auth']
 
 /** A config to hand `setSiteConfig` where `getPayload` is mocked and never reads it. */
 export const siteConfigFixture = {} as unknown as SanitizedConfig
