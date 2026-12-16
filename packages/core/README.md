@@ -53,6 +53,14 @@ Every module is a subpath export, so TypeScript needs `moduleResolution` set to 
 - `utils/poll-loop` (`startPollLoop(poll, { intervalMs })`) needs a browser `document`: a hidden
   page polls at most every 5 s and stops after 10 minutes hidden, both options. `poll` may be async;
   a poll that throws or rejects is logged and the loop carries on.
+- `format/sanitise-text`'s `sanitiseProfileText(value, maxLength)` strips controls, zero-width
+  characters, every bidi control (isolates and U+061C included), the blank Hangul and braille
+  fillers, the soft hyphen, the Khmer invisible vowels, the Mongolian vowel separator and U+FFF0 to
+  U+FFF8. It keeps the combining grapheme joiner, variation selectors and tag characters, which
+  carry spelling. ZWNJ and ZWJ stay only where they join: inside an emoji ZWJ sequence, between two letters
+  of a script that spells with them, and a ZWJ after a Brahmic virama. From 0.6.1, `maxLength`
+  counts UTF-16 units, as a Payload field's `maxLength` does, and the cut keeps whole graphemes. A
+  name with nothing visible left comes back as `''`.
 - `format/date`'s `formatDate` renders a value that isn't a date (an empty or malformed string, an
   invalid `Date`) as `''` rather than throwing mid-render.
 - `utils/signed-token` (`signToken(value, expiresAt, secret)`, `readToken(token, { secret, now })`)
