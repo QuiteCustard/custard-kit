@@ -53,7 +53,7 @@ describe('redirectOnSlugChange', () => {
     expect(created).toEqual([
       {
         from: '/teams/old',
-        to: { type: 'reference', reference: { relationTo: 'teams', value: 7 } },
+        to: { type: 'reference', reference: { relationTo: 'teams', value: 7 }, url: null },
       },
     ])
     expect(result).toEqual({ id: 7, slug: 'new' })

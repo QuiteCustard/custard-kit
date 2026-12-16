@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { sql, type SQL } from 'drizzle-orm'
+import { pgTable, text } from 'drizzle-orm/pg-core'
 import {
   APIError,
   type BasePayload,
@@ -11,8 +12,9 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { resultRows } from './sql-result.js'
-import { transactionDb } from './transaction-db.js'
+import { type SessionDb, transactionDb } from './transaction-db.js'
 import {
+  hasDrizzleTransactions,
   type TransactionSettings,
   withTransaction,
   withTransactionSettings,
@@ -23,6 +25,8 @@ import {
   testConfig,
 } from '@quitecustard/payload/database.fixture.js'
 import {
+  answerMarker,
+  drizzleOnFakeClient,
   fakeDrizzle,
   payloadFixture,
   requestFixture,
@@ -37,6 +41,29 @@ beforeAll(async () => {
 afterEach(() => {
   vi.useRealTimers()
 })
+
+/** A session's drizzle transaction, without the root handle its type also admits. */
+type OpenTransactionDb = Extract<SessionDb, { rollback: unknown }>
+
+/**
+ * Runs `statement` in a nested transaction (a savepoint) on `db`. The session type's `transaction`
+ * is a union of Postgres and SQLite signatures that TypeScript cannot call.
+ */
+const inSavepoint = async (db: object, statement: SQL): Promise<unknown> => {
+  const transaction: unknown = Reflect.get(db, 'transaction')
+
+  if (typeof transaction !== 'function') throw new Error('the handle has no nested transactions')
+
+  return await Reflect.apply(transaction, db, [
+    (nested: { execute: (query: SQL) => Promise<unknown> }) => nested.execute(statement),
+  ])
+}
+
+type Settled = Promise<PromiseSettledResult<unknown>[]>
+
+/** Starts `pending` and settles it, so its rejection counts as handled while the test waits. */
+const settle = (pending: () => PromiseLike<unknown>): Settled =>
+  Promise.allSettled([(async () => await pending())()])
 
 const pgError = (code: string) => Object.assign(new Error(`postgres ${code}`), { code })
 
@@ -64,7 +91,7 @@ const statementParams = (query: unknown): unknown[] =>
       })
     : []
 
-const settingsStatement = 'SELECT set_config($, $, true), set_config($, $, true)'
+const settingsStatement = `SET LOCAL "lock_timeout" = E'200ms'; SET LOCAL "idle_in_transaction_session_timeout" = E'60s'`
 
 /**
  * A stand-in for drizzle on Postgres, for the logic around it: `WRITE <row>` is buffered and kept
@@ -120,7 +147,7 @@ const fakePostgres = (
     let result: T
 
     try {
-      result = await work({ execute })
+      result = await work({ execute: answerMarker(execute) })
     } catch (error) {
       log.push('ROLLBACK')
 
@@ -153,7 +180,7 @@ const hasCode =
     isRecord(error) && (error.code === code || hasCode(code)(error.cause))
 
 const fakePayload = (fake: ReturnType<typeof fakePostgres>) =>
-  payloadFixture({ config, db: { drizzle: fake.drizzle, sessions: {} } })
+  payloadFixture({ config, db: { name: 'postgres', drizzle: fake.drizzle, sessions: {} } })
 
 /** The request's transaction id, refusing a request without one. */
 const openID = async (req: Partial<PayloadRequest>) => {
@@ -191,7 +218,7 @@ describe('withTransaction', () => {
 
     expect(result).toBe('done')
     expect(fake.rows).toEqual(['a'])
-    expect(fake.log).toEqual(['BEGIN', 'WRITE a', 'SELECT 1', 'COMMIT'])
+    expect(fake.log).toEqual(['BEGIN', 'WRITE a', 'COMMIT'])
     expect(payload.db.sessions).toEqual({})
   })
 
@@ -280,15 +307,32 @@ describe('withTransaction', () => {
     expect(fake.log).not.toContain('WRITE b')
   })
 
-  it('refuses a commit or rollback of its transaction from anywhere else', async () => {
-    const payload = fakePayload(fakePostgres())
+  // Payload's commitTransaction and rollbackTransaction remove the registry entry, then call these.
+  // With the entry gone, a lookup of the plain id would fall back to the pool and autocommit.
+  it('refuses a commit or rollback from anywhere else, ending the transaction but keeping its entry', async () => {
+    const fake = fakePostgres()
+    const payload = fakePayload(fake)
 
-    await withTransaction(payload, async (req) => {
-      const session = await sessionOf(payload, req)
+    const outcome = withTransaction(payload, async (req) => {
+      const id = await openID(req)
+      const session = payload.db.sessions?.[id]
 
+      delete payload.db.sessions?.[id]
       await expect(session?.resolve()).rejects.toThrow(/owns this transaction/)
       await expect(session?.reject()).rejects.toThrow(/owns this transaction/)
+      expect(payload.db.sessions?.[id]).toBe(session)
+      await expect(run(payload, req, 'WRITE late')).rejects.toMatchObject({ status: 503 })
+      await expect(
+        withTransaction(payload, () => Promise.resolve('joined'), {
+          req: requestFixture({ transactionID: id }),
+        }),
+      ).rejects.toMatchObject({ status: 503 })
     })
+
+    await expect(outcome).rejects.toMatchObject({ status: 503 })
+    expect(payload.db.sessions).toEqual({})
+    expect(fake.log).not.toContain('WRITE late')
+    expect(fake.rows).toEqual([])
   })
 
   // A Promise id is how Payload tells a caller-owned transaction from its own: initTransaction
@@ -365,6 +409,38 @@ describe('withTransaction', () => {
     expect(work).not.toHaveBeenCalled()
   })
 
+  // With transactions off, Payload's population loader writes `{}` back as the id; a `!= null`
+  // check reads that as a caller transaction that has ended and refuses the work.
+  it.each([
+    ['{}', {}],
+    ['a promise of null', Promise.resolve(null)],
+  ] as const)(
+    'opens its own transaction when the caller request holds %s, keeping its other fields',
+    async (_name, transactionID) => {
+      const fake = fakePostgres()
+      const payload = fakePayload(fake)
+      const caller = requestFixture({
+        transactionID,
+        user: { id: 3, collection: 'users' },
+        context: { quiet: true },
+      })
+
+      await withTransaction(
+        payload,
+        async (req) => {
+          expect(req.user).toEqual({ id: 3, collection: 'users' })
+          expect(req.context).toEqual({ quiet: true })
+          await expect(req.transactionID).resolves.toEqual(expect.any(String))
+          await run(payload, req, 'WRITE a')
+        },
+        { req: caller },
+      )
+
+      expect(fake.log).toEqual(['BEGIN', 'WRITE a', 'COMMIT'])
+      expect(fake.rows).toEqual(['a'])
+    },
+  )
+
   // A caller's population loader is bound to the caller's request and would write this
   // transaction's id onto it.
   it('copies a caller request without a transaction, leaving the caller’s untouched', async () => {
@@ -392,12 +468,357 @@ describe('withTransaction', () => {
     expect(caller.payloadDataLoader).toBe(callerLoader)
   })
 
+  // Hooks and Payload's operations write, define and delete fields on the request they are handed.
+  it('keeps every change work makes to its request off the caller’s', async () => {
+    const payload = fakePayload(fakePostgres())
+    const caller = requestFixture({ user: { id: 3, collection: 'users' }, query: { depth: 1 } })
+    const callerBefore = { ...caller }
+
+    await withTransaction(
+      payload,
+      async (req) => {
+        req.locale = 'fr'
+        Object.defineProperty(req, 'routeParams', { value: { id: 9 }, enumerable: true })
+        expect(Reflect.deleteProperty(req, 'query')).toBe(true)
+        expect(req.locale).toBe('fr')
+        expect(req.routeParams).toEqual({ id: 9 })
+        expect(req.query).toBeUndefined()
+        expect('query' in req).toBe(false)
+        expect('user' in req).toBe(true)
+        expect(Object.keys(req)).not.toContain('query')
+        expect(Object.getOwnPropertyDescriptor(req, 'query')).toBeUndefined()
+        expect(Object.getOwnPropertyDescriptor(req, 'user')?.value).toBe(caller.user)
+        expect({ ...req }).toMatchObject({
+          locale: 'fr',
+          routeParams: { id: 9 },
+          user: caller.user,
+        })
+        expect(Reflect.deleteProperty(req, 'transactionID')).toBe(false)
+        await expect(req.transactionID).resolves.toEqual(expect.any(String))
+
+        req.query = { depth: 2 }
+
+        expect(req.query).toEqual({ depth: 2 })
+        expect(Object.getOwnPropertyDescriptor(req, 'query')).toMatchObject({ value: { depth: 2 } })
+      },
+      { req: caller },
+    )
+
+    expect(caller).toEqual(callerBefore)
+    expect(Reflect.ownKeys(caller)).toEqual(Reflect.ownKeys(callerBefore))
+  })
+
   it('refuses an adapter without drizzle transactions', async () => {
     const payload = payloadFixture({ config, db: {} })
 
     await expect(withTransaction(payload, () => Promise.resolve(1))).rejects.toThrow(
       /needs a Postgres adapter/,
     )
+  })
+
+  // Payload's SQLite adapter has a drizzle with `transaction` and a session registry too, but the
+  // settings, the closing check and the advisory locks are Postgres.
+  it('refuses a drizzle adapter that is not Postgres', async () => {
+    const fake = fakePostgres()
+    const payload = payloadFixture({
+      config,
+      db: { name: 'sqlite', drizzle: fake.drizzle, sessions: {} },
+    })
+
+    expect(hasDrizzleTransactions(payload)).toBe(false)
+    expect(hasDrizzleTransactions(fakePayload(fake))).toBe(true)
+    await expect(withTransaction(payload, () => Promise.resolve(1))).rejects.toThrow(
+      /needs a Postgres adapter/,
+    )
+    expect(fake.log).toEqual([])
+  })
+})
+
+/**
+ * Postgres as drizzle's client meets it, for the guard: `DEADLOCK` fails with 40P01 for its first
+ * `deadlocks` sends and aborts the transaction, after which every statement fails with 25P02 until
+ * a rollback, to the savepoint or of the whole transaction.
+ */
+const stubLabels = pgTable('labels', { label: text('label').notNull() })
+
+/**
+ * Postgres on drizzleOnFakeClient: `DEADLOCK` throws 40P01 while `deadlocks` last and aborts the
+ * transaction, after which every statement throws 25P02 until a rollback. `withTransaction`'s
+ * marker reads back as it was set.
+ */
+const readMarker = "SELECT pg_catalog.current_setting('custard_kit.tx', true) AS marker"
+const openMarker = expect.stringMatching(/^SET LOCAL custard_kit\.tx = '[0-9a-f-]{36}'$/)
+
+const postgresClient = ({ deadlocks = 0 }: { deadlocks?: number } = {}) => {
+  let aborted = false
+  let left = deadlocks
+  let marker: string | null = null
+
+  return drizzleOnFakeClient(
+    (text) => {
+      if (text.startsWith('begin') || text.startsWith('rollback')) aborted = false
+      else if (aborted && text !== 'commit') throw pgError('25P02')
+      else if (text === 'DEADLOCK' && left > 0) {
+        left--
+        aborted = true
+
+        throw pgError('40P01')
+      }
+
+      const opening = /^SET LOCAL custard_kit\.tx = '([^']*)'$/.exec(text)
+
+      if (opening) marker = opening[1] ?? null
+
+      if (text === readMarker) return { rows: [{ marker }] }
+
+      return undefined
+    },
+    { stubLabels },
+  )
+}
+
+describe('withTransaction on drizzle', () => {
+  const labels = stubLabels
+
+  const drizzlePayload = (client: ReturnType<typeof postgresClient>) =>
+    payloadFixture({ config, db: { name: 'postgres', drizzle: client.drizzle, sessions: {} } })
+
+  /** The request's transaction handle from the registry, refusing the root handle. */
+  const handleOf = async (
+    payload: BasePayload,
+    req: Partial<PayloadRequest>,
+  ): Promise<OpenTransactionDb> => {
+    const db = transactionDb(payload, await req.transactionID)
+
+    if (!('rollback' in db)) throw new Error('the request holds no transaction')
+
+    return db
+  }
+
+  /**
+   * `db.query.stubLabels.findFirst()`, the relational builder Payload reads documents through. The
+   * handle's `query` type is a union drizzle builds per schema, which names no table here.
+   */
+  const firstLabel = async (db: object): Promise<unknown> => {
+    const query: unknown = Reflect.get(db, 'query')
+    const builder: unknown = isRecord(query) ? query.stubLabels : undefined
+    const findFirst: unknown = isRecord(builder) ? builder.findFirst : undefined
+
+    if (typeof findFirst !== 'function') throw new Error('the handle has no labels builder')
+
+    return await Reflect.apply(findFirst, builder, [])
+  }
+
+  /** The driver client under a handle's session, called directly. */
+  const queryClient = (db: object, text: string): unknown => {
+    const session: unknown = Reflect.get(db, 'session')
+    const client: unknown = isRecord(session) ? session.client : undefined
+    const query: unknown = isRecord(client) ? client.query : undefined
+
+    if (typeof query !== 'function') throw new Error('the handle has no client')
+
+    return Reflect.apply(query, client, [{ text }])
+  }
+
+  it('sends nothing more from a handle work kept once the transaction has ended', async () => {
+    const client = postgresClient()
+    const payload = drizzlePayload(client)
+    let kept: OpenTransactionDb | undefined
+    let builtEarly: PromiseLike<unknown> | undefined
+
+    await withTransaction(payload, async (req) => {
+      kept = await handleOf(payload, req)
+      builtEarly = kept.insert(labels).values({ label: 'early' })
+      await kept.execute(sql`WRITE`)
+    })
+
+    if (!kept) throw new Error('work did not run')
+
+    const db = kept
+    const ended = { status: 503 }
+
+    expect(client.sent).toEqual(['begin', openMarker, 'WRITE', readMarker, 'commit'])
+    await expect(db.execute(sql`LATE`)).rejects.toMatchObject(ended)
+    await expect(builtEarly).rejects.toMatchObject(ended)
+    await expect(db.insert(labels).values({ label: 'late' })).rejects.toMatchObject(ended)
+    await expect(db.select().from(labels)).rejects.toMatchObject(ended)
+    await expect(inSavepoint(db, sql`LATE`)).rejects.toMatchObject(ended)
+    expect(() => queryClient(db, 'LATE')).toThrow(/transaction ended/)
+    await expect(firstLabel(db)).rejects.toMatchObject(ended)
+    expect(Reflect.get(db.query, 'missing')).toBeUndefined()
+    expect(client.sent).toEqual(['begin', openMarker, 'WRITE', readMarker, 'commit'])
+  })
+
+  it('runs every kind of statement on the handle while the transaction is open', async () => {
+    const client = postgresClient()
+    const payload = drizzlePayload(client)
+
+    const rows = await withTransaction(payload, async (req) => {
+      const db = await handleOf(payload, req)
+
+      await db.insert(labels).values({ label: 'a' })
+      await inSavepoint(db, sql`NESTED`)
+      await db.execute(sql`RAW`)
+      await firstLabel(db)
+
+      return await db.select().from(labels)
+    })
+
+    expect(rows).toEqual([])
+    expect(client.sent).toEqual([
+      'begin',
+      openMarker,
+      'insert into "labels" ("label") values ($1)',
+      'savepoint sp1',
+      'NESTED',
+      'release savepoint sp1',
+      'RAW',
+      'select "label" from "labels" "stubLabels" limit $1',
+      'select "label" from "labels"',
+      readMarker,
+      'commit',
+    ])
+  })
+
+  // The closing check is what fails, with 25P02, which is no contention failure of its own.
+  it('reruns work whose caught deadlock aborted the transaction, when opted in', async () => {
+    const client = postgresClient({ deadlocks: 1 })
+    const payload = drizzlePayload(client)
+    const calls = { count: 0 }
+
+    const outcome = withTransaction(
+      payload,
+      async (req) => {
+        const db = await handleOf(payload, req)
+
+        calls.count++
+        await db.execute(sql`DEADLOCK`).catch(() => null)
+        await db.execute(sql`WRITE`).catch(() => null)
+
+        return 'done'
+      },
+      { retryTransient: true },
+    )
+
+    await expect(outcome).resolves.toBe('done')
+    expect(calls.count).toBe(2)
+    expect(client.sent.filter((text) => text === 'begin' || text === 'commit')).toEqual([
+      'begin',
+      'begin',
+      'commit',
+    ])
+  })
+
+  it('reruns work whose deadlock through the raw client it caught, when opted in', async () => {
+    const client = postgresClient({ deadlocks: 1 })
+    const payload = drizzlePayload(client)
+    const calls = { count: 0 }
+
+    const outcome = withTransaction(
+      payload,
+      async (req) => {
+        calls.count++
+        await Promise.resolve(queryClient(await handleOf(payload, req), 'DEADLOCK')).catch(
+          () => null,
+        )
+
+        return 'done'
+      },
+      { retryTransient: true },
+    )
+
+    await expect(outcome).resolves.toBe('done')
+    expect(calls.count).toBe(2)
+  })
+
+  // Payload passes `transactionOptions` to drizzle as given, and Postgres reads the level in any
+  // case.
+  it('opens its own transaction at an isolation level and access mode given in capitals', async () => {
+    const client = postgresClient()
+    const payload = payloadFixture({
+      config,
+      db: {
+        name: 'postgres',
+        drizzle: client.drizzle,
+        sessions: {},
+        transactionOptions: { isolationLevel: 'SERIALIZABLE', accessMode: 'READ WRITE' },
+      },
+    })
+
+    await withTransaction(payload, () => Promise.resolve())
+
+    expect(client.sent[0]).toBe('begin isolation level serializable read write')
+  })
+
+  // Once work is seen to have ended the block, what it committed stays, so no later failure (the
+  // ROLLBACK on a dropped connection here) reruns it on a contention failure it caught.
+  it('never reruns once work ended the block, whatever fails after', async () => {
+    // Work's COMMIT has ended the block before the close, so the marker reads back empty.
+    const client = drizzleOnFakeClient((text) => {
+      if (text === 'DEADLOCK') throw pgError('40P01')
+      if (text === 'rollback') throw new Error('Connection terminated unexpectedly')
+      if (text === readMarker) return { rows: [{ marker: null }] }
+
+      return undefined
+    })
+    const payload = drizzlePayload(client)
+    const calls = { count: 0 }
+
+    const outcome = withTransaction(
+      payload,
+      async (req) => {
+        const db = await handleOf(payload, req)
+
+        calls.count++
+        await db.execute(sql`COMMIT`)
+        await db.execute(sql`DEADLOCK`).catch(() => null)
+      },
+      { retryTransient: true },
+    )
+
+    await expect(outcome).rejects.toThrow('Failed query: rollback')
+    expect(calls.count).toBe(1)
+  })
+
+  it('throws the aborted transaction’s own error for a caught deadlock by default', async () => {
+    const client = postgresClient({ deadlocks: 1 })
+    const payload = drizzlePayload(client)
+
+    const outcome = withTransaction(payload, async (req) => {
+      await (await handleOf(payload, req)).execute(sql`DEADLOCK`).catch(() => null)
+    })
+
+    await expect(outcome).rejects.toSatisfy(hasCode('25P02'))
+  })
+
+  it('commits without a rerun when a caught deadlock was rolled back to a savepoint', async () => {
+    const client = postgresClient({ deadlocks: 1 })
+    const payload = drizzlePayload(client)
+    const calls = { count: 0 }
+
+    await withTransaction(
+      payload,
+      async (req) => {
+        const db = await handleOf(payload, req)
+
+        calls.count++
+        await inSavepoint(db, sql`DEADLOCK`).catch(() => null)
+        await db.execute(sql`WRITE`)
+      },
+      { retryTransient: true },
+    )
+
+    expect(calls.count).toBe(1)
+    expect(client.sent).toEqual([
+      'begin',
+      openMarker,
+      'savepoint sp1',
+      'DEADLOCK',
+      'rollback to savepoint sp1',
+      'WRITE',
+      readMarker,
+      'commit',
+    ])
   })
 })
 
@@ -641,8 +1062,11 @@ describe.skipIf(!databaseUrl)('withTransaction on Postgres', () => {
   let payload: BasePayload
 
   // A table of this run only, so a parallel run against the same database never meets it.
-  const table = sql.raw(`"custard_kit_test_${randomUUID().replaceAll('-', '_')}"`)
+  const tableName = `custard_kit_test_${randomUUID().replaceAll('-', '_')}`
+  const table = sql.raw(`"${tableName}"`)
+  const labels = pgTable(tableName, { label: text('label').notNull() })
   const lockKey = `custard-kit-test:${randomUUID()}`
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
   const savedRows = async () =>
     resultRows(
@@ -651,6 +1075,15 @@ describe.skipIf(!databaseUrl)('withTransaction on Postgres', () => {
 
   const insert = (req: Partial<PayloadRequest>, label: string) =>
     runSql(payload, req, sql`INSERT INTO ${table} (label) VALUES (${label})`)
+
+  /** The request's transaction handle, refusing the pooled root handle. */
+  const sessionDb = async (req: Partial<PayloadRequest>): Promise<OpenTransactionDb> => {
+    const db = transactionDb(payload, await req.transactionID)
+
+    if (!('rollback' in db)) throw new Error('the request holds no transaction')
+
+    return db
+  }
 
   /** Holds the advisory lock on `lockKey` through `withTransaction` until released. */
   const holdLock = async () => {
@@ -695,6 +1128,29 @@ describe.skipIf(!databaseUrl)('withTransaction on Postgres', () => {
     await payload.db.drizzle.execute(sql`DELETE FROM ${table}`)
   })
 
+  it('opens and commits its own transaction for a caller request holding {} as its id', async () => {
+    await withTransaction(payload, (req) => insert(req, 'a'), {
+      req: requestFixture({ transactionID: {}, context: { quiet: true } }),
+    })
+
+    expect(await savedRows()).toEqual(['a'])
+  })
+
+  it('refuses a caller request naming a transaction that has ended', async () => {
+    const transactionID = await payload.db.beginTransaction()
+
+    if (transactionID == null) throw new Error('the adapter opened no transaction')
+
+    await payload.db.rollbackTransaction(transactionID)
+
+    await expect(
+      withTransaction(payload, (req) => insert(req, 'a'), {
+        req: requestFixture({ transactionID }),
+      }),
+    ).rejects.toMatchObject({ status: 503 })
+    expect(await savedRows()).toEqual([])
+  })
+
   it('commits work’s writes', async () => {
     await withTransaction(payload, (req) => insert(req, 'a'))
 
@@ -711,6 +1167,287 @@ describe.skipIf(!databaseUrl)('withTransaction on Postgres', () => {
     expect(await savedRows()).toEqual([])
   })
 
+  // A COMMIT or ROLLBACK that work sends itself ends the transaction under withTransaction: what
+  // was committed, or autocommitted on the bare connection after it, stays, so the call must not
+  // report a transaction that held together.
+  describe('when work ends the transaction with its own statement', () => {
+    const endedByWork = { message: expect.stringMatching(/ended its transaction/) }
+
+    // The closing read follows the BEGIN straight away, the closest the two timestamps come.
+    it('reads a transaction work sent nothing on as still open', async () => {
+      for (let round = 0; round < 50; round++)
+        await expect(withTransaction(payload, () => Promise.resolve(round))).resolves.toBe(round)
+    })
+
+    it('opens with work’s own SET TRANSACTION', async () => {
+      const level = await withTransaction(payload, async (req) => {
+        await runSql(payload, req, sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`)
+
+        const [row] = resultRows(
+          await runSql(payload, req, sql`SELECT current_setting('transaction_isolation') AS level`),
+        )
+
+        return isRecord(row) ? row.level : null
+      })
+
+      expect(level).toBe('serializable')
+    })
+
+    it('throws after a ROLLBACK and an insert that autocommitted', async () => {
+      const outcome = withTransaction(payload, async (req) => {
+        await insert(req, 'a')
+        await runSql(payload, req, sql`ROLLBACK`)
+        await insert(req, 'b')
+      })
+
+      await expect(outcome).rejects.toMatchObject(endedByWork)
+      expect(await savedRows()).toEqual(['b'])
+    })
+
+    it('throws its own error, naming work’s, after a COMMIT and a throw', async () => {
+      const failure = new Error('work failed')
+      const outcome = withTransaction(payload, async (req) => {
+        await insert(req, 'a')
+        await runSql(payload, req, sql`COMMIT`)
+        await insert(req, 'b')
+
+        throw failure
+      })
+
+      await expect(outcome).rejects.toMatchObject({ ...endedByWork, cause: failure })
+      expect(await savedRows()).toEqual(['a', 'b'])
+    })
+
+    it('throws after a COMMIT and a failure work caught', async () => {
+      const outcome = withTransaction(payload, async (req) => {
+        await insert(req, 'a')
+        await runSql(payload, req, sql`COMMIT`)
+        await runSql(payload, req, sql`SELECT 1 / 0`).catch(() => null)
+      })
+
+      await expect(outcome).rejects.toMatchObject(endedByWork)
+      expect(await savedRows()).toEqual(['a'])
+    })
+
+    // A chained or re-begun block is a transaction of work's own, which withTransaction rolls back.
+    it.each([
+      ['COMMIT AND CHAIN', ['a']],
+      ['ROLLBACK AND CHAIN', []],
+      ['COMMIT; BEGIN', ['a']],
+      ['ROLLBACK; BEGIN', []],
+    ])('throws after %s', async (statement, kept) => {
+      const outcome = withTransaction(payload, async (req) => {
+        await insert(req, 'a')
+
+        for (const part of statement.split('; ')) await runSql(payload, req, sql.raw(part))
+
+        await insert(req, 'b')
+      })
+
+      await expect(outcome).rejects.toMatchObject(endedByWork)
+      expect(await savedRows()).toEqual(kept)
+    })
+
+    // Payload ending the id under work takes the early-end branch; the block work ended itself
+    // still decides, and a caught contention failure never reruns committed work.
+    it('never reruns work that committed itself when Payload also ended its id', async () => {
+      await payload.db.drizzle.execute(sql`INSERT INTO ${table} (label) VALUES ('held')`)
+
+      const taken = Promise.withResolvers<void>()
+      const released = Promise.withResolvers<void>()
+      const holder = withTransaction(payload, async (req) => {
+        await runSql(payload, req, sql`SELECT label FROM ${table} WHERE label = 'held' FOR UPDATE`)
+        taken.resolve()
+        await released.promise
+      })
+      const calls = { count: 0 }
+
+      await Promise.race([taken.promise, holder])
+
+      try {
+        const outcome = withTransaction(
+          payload,
+          async (req) => {
+            calls.count++
+            const id = await openID(req)
+
+            await insert(req, 'a')
+            await runSql(payload, req, sql`COMMIT`)
+            await runSql(
+              payload,
+              req,
+              sql`SELECT label FROM ${table} WHERE label = 'held' FOR UPDATE NOWAIT`,
+            ).catch(() => null)
+
+            if (calls.count > 1) return
+
+            const sessions = payload.db.sessions ?? {}
+            const entry = sessions[id]
+
+            delete sessions[id]
+            await entry?.reject().catch(() => null)
+          },
+          { retryTransient: true },
+        )
+
+        await expect(outcome).rejects.toMatchObject(endedByWork)
+      } finally {
+        released.resolve()
+        await holder
+      }
+
+      expect(calls.count).toBe(1)
+      expect(await savedRows()).toEqual(['a', 'held'])
+    })
+
+    /** Holds the committed row labelled 'held' FOR UPDATE through `withTransaction` until released. */
+    const holdHeldRow = async () => {
+      await payload.db.drizzle.execute(sql`INSERT INTO ${table} (label) VALUES ('held')`)
+
+      const taken = Promise.withResolvers<void>()
+      const released = Promise.withResolvers<void>()
+      const holder = withTransaction(payload, async (req) => {
+        await runSql(payload, req, sql`SELECT label FROM ${table} WHERE label = 'held' FOR UPDATE`)
+        taken.resolve()
+        await released.promise
+      })
+
+      await Promise.race([taken.promise, holder])
+
+      return async () => {
+        released.resolve()
+        await holder
+      }
+    }
+
+    const lockHeld = () => sql`SELECT label FROM ${table} WHERE label = 'held' FOR UPDATE NOWAIT`
+
+    // Work's own block after a chained or re-begun end is aborted by the failure, so the marker
+    // can't be read; the transaction-control statement work sent decides it ended the block.
+    describe.each(['COMMIT AND CHAIN', 'COMMIT; BEGIN'])('after %s', (ending) => {
+      it.each([
+        ['a caught 55P03', true, true],
+        ['a thrown 55P03', true, false],
+        ['a caught division by zero', false, true],
+        ['a thrown division by zero', false, false],
+      ])('throws the work-ended error after %s, never rerunning', async (_name, lock, caught) => {
+        for (const retryTransient of [true, false]) {
+          const release = lock ? await holdHeldRow() : async () => {}
+          const calls = { count: 0 }
+
+          try {
+            const outcome = withTransaction(
+              payload,
+              async (req) => {
+                calls.count++
+                await insert(req, 'a')
+
+                for (const part of ending.split('; ')) await runSql(payload, req, sql.raw(part))
+
+                const failing = runSql(payload, req, lock ? lockHeld() : sql`SELECT 1 / 0`)
+
+                if (caught) await failing.catch(() => null)
+                else await failing
+              },
+              { retryTransient },
+            )
+
+            await expect(outcome).rejects.toMatchObject(endedByWork)
+          } finally {
+            await release()
+          }
+
+          expect(calls.count).toBe(1)
+          expect(await savedRows()).toEqual(lock ? ['a', 'held'] : ['a'])
+          await payload.db.drizzle.execute(sql`DELETE FROM ${table}`)
+        }
+      })
+    })
+
+    // Savepoints, and the words of a transaction-control statement inside a literal or an
+    // identifier, leave the block open, so a contention failure still reruns.
+    it('reruns a contention failure in a block work only touched savepoints in', async () => {
+      const release = await holdHeldRow()
+      const calls = { count: 0 }
+
+      try {
+        await withTransaction(
+          payload,
+          async (req) => {
+            calls.count++
+            await runSql(payload, req, sql`SAVEPOINT before_write`)
+            await insert(req, 'a')
+            await runSql(payload, req, sql`ROLLBACK TO SAVEPOINT before_write`)
+            await runSql(payload, req, sql`ROLLBACK TO before_write`)
+            await runSql(payload, req, sql`RELEASE SAVEPOINT before_write`)
+            await runSql(payload, req, sql.raw(`SELECT 'COMMIT; BEGIN' AS "commit", $$END$$ AS x`))
+            await runSql(payload, req, sql.raw(`/* ROLLBACK */ SELECT 1 -- COMMIT`))
+
+            if (calls.count === 1) await runSql(payload, req, lockHeld())
+            else await insert(req, 'b')
+          },
+          { retryTransient: true },
+        )
+      } finally {
+        await release()
+      }
+
+      expect(calls.count).toBe(2)
+      expect(await savedRows()).toEqual(['b', 'held'])
+    })
+
+    // RESET ALL reverts every SET LOCAL, the marker included.
+    it('reads a RESET ALL inside work as an ended block', async () => {
+      const outcome = withTransaction(payload, async (req) => {
+        await insert(req, 'a')
+        await runSql(payload, req, sql`RESET ALL`)
+      })
+
+      await expect(outcome).rejects.toMatchObject(endedByWork)
+      expect(await savedRows()).toEqual([])
+    })
+
+    it('throws after an END, and keeps a savepoint rollback as work’s own', async () => {
+      await expect(
+        withTransaction(payload, (req) => runSql(payload, req, sql`END`)),
+      ).rejects.toMatchObject(endedByWork)
+
+      await withTransaction(payload, async (req) => {
+        await insert(req, 'kept')
+        await inSavepoint(await sessionDb(req), sql`SELECT 1 / 0`).catch(() => null)
+      })
+
+      expect(await savedRows()).toEqual(['kept'])
+    })
+
+    // The caught lock failure aborts the transaction, so the COMMIT rolls it back, and the insert
+    // after it autocommits: a rerun would write it twice.
+    it('never reruns work that ended the transaction, after a caught contention failure', async () => {
+      const calls = { count: 0 }
+      const release = await holdLock()
+
+      try {
+        const outcome = withTransaction(
+          payload,
+          async (req) => {
+            calls.count++
+            await lockThenInsert('a', { count: 0 })(req).catch(() => null)
+            await runSql(payload, req, sql`COMMIT`)
+            await insert(req, 'b')
+          },
+          { retryTransient: true },
+        )
+
+        await expect(outcome).rejects.toMatchObject(endedByWork)
+      } finally {
+        await release()
+      }
+
+      expect(calls.count).toBe(1)
+      expect(await savedRows()).toEqual(['b'])
+    })
+  })
+
   it('refuses a write through the request once the transaction has ended', async () => {
     let held: PayloadRequest | undefined
 
@@ -724,6 +1461,219 @@ describe.skipIf(!databaseUrl)('withTransaction on Postgres', () => {
     await expect(insert(held, 'late')).rejects.toMatchObject({ status: 503 })
     await expect(initTransaction(held)).rejects.toMatchObject({ status: 503 })
     expect(await savedRows()).toEqual(['a'])
+  })
+
+  // The handle stays usable after `work` returns: a statement sent after the closing check and
+  // before COMMIT fails the transaction, and Postgres answers COMMIT with ROLLBACK, no error.
+  it('refuses a statement a handle sends after work returned, committing what work did', async () => {
+    let floating: Settled | undefined
+
+    await withTransaction(payload, async (req) => {
+      const db = transactionDb(payload, await req.transactionID)
+
+      await insert(req, 'kept')
+
+      floating = settle(async () => {
+        await db.execute(sql`SELECT pg_sleep(0.05)`)
+        await db.execute(sql`SELECT 1 / 0`)
+      })
+    })
+
+    expect(await floating).toMatchObject([{ status: 'rejected', reason: { status: 503 } }])
+    expect(await savedRows()).toEqual(['kept'])
+  })
+
+  it('throws and commits nothing when a statement work left running fails', async () => {
+    let floating: Settled | undefined
+
+    const outcome = withTransaction(payload, async (req) => {
+      const db = transactionDb(payload, await req.transactionID)
+
+      await insert(req, 'a')
+
+      floating = settle(() => db.execute(sql`SELECT 1 / (SELECT 0 FROM pg_sleep(0.05))`))
+
+      // Lets the floating statement reach the connection before work returns.
+      await new Promise((resolve) => setImmediate(resolve))
+    })
+
+    await expect(outcome).rejects.toSatisfy(hasCode('25P02'))
+    const [left] = (await floating) ?? []
+
+    expect(left?.status === 'rejected' && hasCode('22012')(left.reason)).toBe(true)
+    expect(await savedRows()).toEqual([])
+  })
+
+  // Drizzle's transaction hands its connection back to the pool once it ends, so a statement on a
+  // kept handle would run there: autocommitted, or inside another request's transaction.
+  it('refuses every statement on a handle work kept, once the transaction has ended', async () => {
+    let kept: OpenTransactionDb | undefined
+    let builtEarly: PromiseLike<unknown> | undefined
+
+    await withTransaction(payload, async (req) => {
+      kept = await sessionDb(req)
+      builtEarly = kept.insert(labels).values({ label: 'built early' })
+      await insert(req, 'a')
+    })
+
+    if (!kept) throw new Error('work did not run')
+
+    const db = kept
+    const [firstQuery] = Object.values(db.query)
+
+    await expect(
+      db.execute(sql`INSERT INTO ${table} (label) VALUES ('late')`),
+    ).rejects.toMatchObject({ status: 503 })
+    await expect(builtEarly).rejects.toMatchObject({ status: 503 })
+    await expect(db.insert(labels).values({ label: 'builder' })).rejects.toMatchObject({
+      status: 503,
+    })
+    await expect(db.select().from(labels)).rejects.toMatchObject({ status: 503 })
+    await expect(firstQuery?.findFirst()).rejects.toMatchObject({ status: 503 })
+    await expect(
+      inSavepoint(db, sql`INSERT INTO ${table} (label) VALUES ('nested')`),
+    ).rejects.toMatchObject({ status: 503 })
+    await expect(payload.db.execute({ db, raw: 'SELECT 1' })).rejects.toMatchObject({
+      status: 503,
+    })
+    expect(await savedRows()).toEqual(['a'])
+  })
+
+  it('runs every kind of statement on a kept handle while the transaction is open', async () => {
+    const outcome = withTransaction(payload, async (req) => {
+      const db = await sessionDb(req)
+
+      await db.insert(labels).values({ label: 'builder' })
+      await inSavepoint(db, sql`INSERT INTO ${table} (label) VALUES ('nested')`)
+      await payload.db.execute({ db, raw: `INSERT INTO "${tableName}" (label) VALUES ('raw')` })
+
+      return (await db.select().from(labels)).map((row) => row.label).sort()
+    })
+
+    await expect(outcome).resolves.toEqual(['builder', 'nested', 'raw'])
+    expect(await savedRows()).toEqual(['builder', 'nested', 'raw'])
+  })
+
+  // Payload's REST handlers build the request on a `Request`, whose headers, method and body live
+  // in private fields behind getters on its prototype; a copy of its own fields loses all three.
+  it('keeps a Request-based caller request’s headers and method, and leaves it untouched', async () => {
+    const caller = Object.assign(
+      new Request('https://example.test/api/labels', {
+        method: 'POST',
+        headers: { 'x-custard': 'kept' },
+        body: JSON.stringify({ label: 'from body' }),
+      }),
+      { context: { quiet: true } },
+    )
+    const callerKeys = Reflect.ownKeys(caller)
+
+    const seen = await withTransaction(
+      payload,
+      async (req) => {
+        const body: unknown = await req.json?.()
+
+        await insert(req, isRecord(body) && typeof body.label === 'string' ? body.label : 'none')
+
+        return {
+          header: req.headers.get('x-custard'),
+          method: req.method,
+          url: req.url,
+          context: req.context,
+          isRequest: req instanceof Request,
+        }
+      },
+      { req: caller },
+    )
+
+    expect(seen).toEqual({
+      header: 'kept',
+      method: 'POST',
+      url: 'https://example.test/api/labels',
+      context: { quiet: true },
+      isRequest: true,
+    })
+    expect(await savedRows()).toEqual(['from body'])
+    expect(Reflect.ownKeys(caller)).toEqual(callerKeys)
+    expect(caller.context).toEqual({ quiet: true })
+  })
+
+  // A caught lock-wait refusal leaves the transaction aborted, so the closing check fails with
+  // 25P02, which is no contention failure of its own.
+  it('reruns work whose refused lock wait it caught, when opted in', async () => {
+    const release = await holdLock()
+    const calls = { count: 0 }
+    const waiter = withTransaction(
+      payload,
+      async (req) => {
+        calls.count++
+        await runSql(payload, req, sql`SET LOCAL lock_timeout = '50ms'`)
+        await runSql(
+          payload,
+          req,
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+        ).catch(() => null)
+        await insert(req, 'waiter').catch(() => null)
+
+        return 'waiter'
+      },
+      { retryTransient: true },
+    )
+
+    await pause(400)
+    await release()
+
+    await expect(waiter).resolves.toBe('waiter')
+    expect(calls.count).toBeGreaterThan(1)
+    expect(await savedRows()).toEqual(['waiter'])
+  })
+
+  it('throws the aborted transaction’s own error for a caught lock-wait refusal by default', async () => {
+    const release = await holdLock()
+
+    try {
+      await expect(
+        withTransaction(payload, async (req) => {
+          await runSql(payload, req, sql`SET LOCAL lock_timeout = '50ms'`)
+          await runSql(
+            payload,
+            req,
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+          ).catch(() => null)
+        }),
+      ).rejects.toSatisfy(hasCode('25P02'))
+    } finally {
+      await release()
+    }
+
+    expect(await savedRows()).toEqual([])
+  })
+
+  it('commits without a rerun when a caught lock-wait refusal was rolled back to a savepoint', async () => {
+    const release = await holdLock()
+    const calls = { count: 0 }
+
+    try {
+      await withTransaction(
+        payload,
+        async (req) => {
+          const db = await sessionDb(req)
+
+          calls.count++
+          await db.execute(sql`SET LOCAL lock_timeout = '50ms'`)
+          await inSavepoint(
+            db,
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+          ).catch(() => null)
+          await insert(req, 'after')
+        },
+        { retryTransient: true },
+      )
+    } finally {
+      await release()
+    }
+
+    expect(calls.count).toBe(1)
+    expect(await savedRows()).toEqual(['after'])
   })
 
   it('throws and commits nothing when Payload ends the transaction under work', async () => {
@@ -912,6 +1862,7 @@ const settingsAdapter = (
   const session = fakeDrizzle(responses)
   const rolledBack: unknown[] = []
   const db = {
+    name: 'postgres',
     drizzle,
     sessions: { opened: { db: session.drizzle } },
     beginTransaction: () => Promise.resolve(opened),
@@ -940,7 +1891,7 @@ const initialise = (adapter: { init: (args: { payload: BasePayload }) => unknown
 }
 
 describe('withTransactionSettings', () => {
-  it('applies every setting, bound as values, on each transaction Payload begins', async () => {
+  it('applies every setting as an escaped literal on each transaction Payload begins', async () => {
     const { adapter, session } = settingsAdapter([{ rows: [] }])
     const payload = initialise(withTransactionSettings(adapter, limits))
 
@@ -951,9 +1902,72 @@ describe('withTransactionSettings', () => {
 
         return [statementText(query), statementParams(query)]
       }),
-    ).toEqual([
-      [settingsStatement, ['lock_timeout', '200ms', 'idle_in_transaction_session_timeout', '60s']],
+    ).toEqual([[settingsStatement, []]])
+  })
+
+  // A name goes into the SET statement as it is, so anything but a parameter name is refused.
+  it('refuses a setting name that is no parameter name, or a value holding a NUL', () => {
+    const { adapter } = settingsAdapter([])
+
+    expect(() =>
+      initialise(withTransactionSettings(adapter, { 'lock_timeout = 0; DROP TABLE x; --': '1s' })),
+    ).toThrow('Not a Postgres setting name')
+    expect(() => initialise(withTransactionSettings(adapter, { lock_timeout: '1s\0' }))).toThrow(
+      'NUL character',
+    )
+    expect(() =>
+      initialise(withTransactionSettings(adapter, { 'custard.limit': '1', lock_timeout: '1s' })),
+    ).not.toThrow()
+  })
+
+  // A plain string is one quoted element, so a list-valued parameter given one would name a
+  // single schema called "public, pg_catalog".
+  it('refuses a comma-separated string for a list-valued parameter', () => {
+    const { adapter } = settingsAdapter([])
+
+    for (const name of [
+      'search_path',
+      'Search_Path',
+      'temp_tablespaces',
+      'session_preload_libraries',
+      'local_preload_libraries',
     ])
+      expect(() =>
+        initialise(withTransactionSettings(adapter, { [name]: 'public, pg_catalog' })),
+      ).toThrow(/list/)
+
+    expect(() => initialise(withTransactionSettings(adapter, { search_path: [] }))).toThrow(
+      /at least one/,
+    )
+    expect(() =>
+      initialise(withTransactionSettings(adapter, { search_path: ['public', 'pg_catalog'] })),
+    ).not.toThrow()
+  })
+
+  it('sends a list as escaped literals, and quotes every part of the name', async () => {
+    const { adapter, session } = settingsAdapter([{ rows: [] }])
+    const payload = initialise(
+      withTransactionSettings(adapter, {
+        search_path: ['public', "o'brien"],
+        'app.user': 'x',
+      }),
+    )
+
+    await payload.db.beginTransaction()
+
+    expect(
+      session.statements.map((text) => statementText({ queryChunks: JSON.parse(text) })),
+    ).toEqual([`SET LOCAL "search_path" = E'public', E'o''brien'; SET LOCAL "app"."user" = E'x'`])
+  })
+
+  // A setting under the kit's own prefix would overwrite withTransaction's marker.
+  it('refuses a setting under the custard_kit prefix', () => {
+    const { adapter } = settingsAdapter([])
+
+    for (const name of ['custard_kit.tx', 'Custard_Kit.other', 'CUSTARD_KIT.x'])
+      expect(() => initialise(withTransactionSettings(adapter, { [name]: '1' }))).toThrow(
+        /custard_kit/,
+      )
   })
 
   // A transaction whose settings failed would run without the limits the site relies on.
@@ -994,7 +2008,7 @@ describe('withTransactionSettings', () => {
 
     await withTransaction(payload, (req) => run(payload, req, 'WRITE a'))
 
-    expect(fake.log).toEqual(['BEGIN', settingsStatement, 'WRITE a', 'SELECT 1', 'COMMIT'])
+    expect(fake.log).toEqual(['BEGIN', settingsStatement, 'WRITE a', 'COMMIT'])
   })
 
   // The transaction's owner applied them when it began; applying them again would undo a setting
@@ -1019,7 +2033,7 @@ describe('withTransactionSettings', () => {
 
     await withTransaction(payload, (req) => run(payload, req, 'WRITE a'))
 
-    expect(fake.log).toEqual(['BEGIN', 'WRITE a', 'SELECT 1', 'COMMIT'])
+    expect(fake.log).toEqual(['BEGIN', 'WRITE a', 'COMMIT'])
   })
 })
 
@@ -1082,6 +2096,80 @@ describe.skipIf(!databaseUrl)('withTransactionSettings on Postgres', () => {
     expect(await show(payload.db.drizzle, 'lock_timeout')).toBe('0')
   })
 
+  // SET takes no snapshot, so a transaction opened with settings still takes SET TRANSACTION.
+  it('lets work open with SET TRANSACTION under the settings', async () => {
+    const inside = await withTransaction(payload, async (req) => {
+      const db = transactionDb(payload, await req.transactionID)
+
+      await db.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`)
+
+      return [await show(db, 'transaction_isolation'), await show(db, 'lock_timeout')]
+    })
+
+    expect(inside).toEqual(['serializable', '200ms'])
+  })
+
+  it('lets a transaction Payload begins open with SET TRANSACTION under the settings', async () => {
+    const transactionID = await payload.db.beginTransaction()
+
+    if (transactionID == null) throw new Error('the adapter opened no transaction')
+
+    try {
+      const db = transactionDb(payload, transactionID)
+
+      await db.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`)
+      expect(await show(db, 'transaction_isolation')).toBe('serializable')
+    } finally {
+      await payload.db.rollbackTransaction(transactionID)
+    }
+  })
+
+  it('applies a list, a reserved-word custom name and a mixed-case name as Postgres reads them', async () => {
+    const configured = await startTestPayload({
+      transactionSettings: {
+        search_path: ['public', 'pg_catalog'],
+        'app.user': 'mr.example',
+        'myapp.order': '3',
+        Lock_Timeout: '250ms',
+      },
+      key: 'list-and-reserved-settings',
+    })
+
+    try {
+      const values = await withTransaction(configured, async (req) => {
+        const db = transactionDb(configured, await req.transactionID)
+
+        return [
+          await show(db, 'search_path'),
+          await show(db, 'app.user'),
+          await show(db, 'myapp.order'),
+          await show(db, 'lock_timeout'),
+        ]
+      })
+
+      expect(values).toEqual(['public, pg_catalog', 'mr.example', '3', '250ms'])
+    } finally {
+      await configured.destroy()
+    }
+  })
+
+  it('applies a value that needs quoting as given', async () => {
+    const quoted = await startTestPayload({
+      transactionSettings: { application_name: "custard-kit's \\ test" },
+      key: 'quoted-settings',
+    })
+
+    try {
+      const name = await withTransaction(quoted, async (req) =>
+        show(transactionDb(quoted, await req.transactionID), 'application_name'),
+      )
+
+      expect(name).toBe("custard-kit's \\ test")
+    } finally {
+      await quoted.destroy()
+    }
+  })
+
   it('holds the settings in a transaction Payload begins', async () => {
     const transactionID = await payload.db.beginTransaction()
 
@@ -1139,5 +2227,94 @@ describe.skipIf(!databaseUrl)('withTransactionSettings on Postgres', () => {
         isRecord(row) ? row.label : null,
       ),
     ).toEqual(['waiter'])
+  })
+})
+
+describe.skipIf(!databaseUrl)('withTransaction on a configured Postgres adapter', () => {
+  const instances: BasePayload[] = []
+
+  const start = async (options: Parameters<typeof startTestPayload>[0]) => {
+    const payload = await startTestPayload(options)
+
+    instances.push(payload)
+
+    return payload
+  }
+
+  const setting = async (db: { execute: (query: SQL) => Promise<unknown> }, name: string) => {
+    const [row] = resultRows(await db.execute(sql`SELECT current_setting(${name}) AS value`))
+
+    return isRecord(row) ? row.value : null
+  }
+
+  /** Each setting named, inside a transaction of withTransaction's own and one Payload begins. */
+  const settingsInBoth = async (payload: BasePayload, names: string[]) => {
+    const own = await withTransaction(payload, async (req) => {
+      const db = transactionDb(payload, await req.transactionID)
+
+      return await Promise.all(names.map((name) => setting(db, name)))
+    })
+    const transactionID = await payload.db.beginTransaction()
+
+    if (transactionID == null) throw new Error('the adapter opened no transaction')
+
+    try {
+      const db = transactionDb(payload, transactionID)
+      const begun = await Promise.all(names.map((name) => setting(db, name)))
+
+      return { own, begun }
+    } finally {
+      await payload.db.rollbackTransaction(transactionID)
+    }
+  }
+
+  afterAll(async () => {
+    await Promise.all(instances.map((payload) => payload.destroy()))
+  })
+
+  // Payload's beginTransaction opens every transaction with the adapter's transactionOptions.
+  it('opens its own transaction at the adapter’s isolation level', async () => {
+    const payload = await start({
+      transactionOptions: { isolationLevel: 'serializable' },
+      key: 'transaction-options',
+    })
+
+    expect(await settingsInBoth(payload, ['transaction_isolation'])).toEqual({
+      own: ['serializable'],
+      begun: ['serializable'],
+    })
+  })
+
+  // Payload calls beginTransaction on `payload.db`, the copy, and only the copy gets a drizzle
+  // when the adapter connects.
+  it('applies the settings through an outer wrapper that spreads the adapter instance', async () => {
+    const payload = await start({
+      transactionSettings: limits,
+      wrapAdapter: (adapter) => ({ ...adapter, init: (args) => ({ ...adapter.init(args) }) }),
+      key: 'spread-adapter',
+    })
+
+    expect(await settingsInBoth(payload, ['lock_timeout'])).toEqual({
+      own: ['200ms'],
+      begun: ['200ms'],
+    })
+  })
+
+  it('applies both sets of settings when the adapter is wrapped twice, the outer winning', async () => {
+    const payload = await start({
+      transactionSettings: { lock_timeout: '200ms', statement_timeout: '5s' },
+      wrapAdapter: (adapter) =>
+        withTransactionSettings(adapter, {
+          statement_timeout: '7s',
+          idle_in_transaction_session_timeout: '60s',
+        }),
+      key: 'twice-wrapped-adapter',
+    })
+    const names = ['lock_timeout', 'statement_timeout', 'idle_in_transaction_session_timeout']
+
+    expect(await settingsInBoth(payload, names)).toEqual({
+      own: ['200ms', '7s', '1min'],
+      begun: ['200ms', '7s', '1min'],
+    })
   })
 })

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { PayloadRequest } from 'payload'
+import { initTransaction, type PayloadRequest } from 'payload'
 import { appendUserSession } from './sessions.js'
+import { withTransaction } from './transaction.js'
+import { testConfig } from '@quitecustard/payload/database.fixture.js'
 import {
   fakeDrizzle,
   payloadFixture,
@@ -90,11 +92,85 @@ describe('appendUserSession', () => {
     expect(session.calls()).toBe(0)
   })
 
+  // With transactions off, Payload's population loader leaves `{}` as the request's id: no
+  // transaction, not one that has ended.
+  it('uses the root handle when the request holds {} in place of an id', async () => {
+    const { root, session } = await run({ req: requestFixture({ transactionID: {} }) })
+
+    expect(root.calls()).toBe(1)
+    expect(session.calls()).toBe(0)
+  })
+
+  // Where `{}` comes from: on an adapter with transactions off, beginTransaction resolves null, so
+  // initTransaction leaves a promise of null on the request for good, and the population loader,
+  // whose cache keys are JSON, writes that back as `{}`. No transaction exists to stay inside.
+  it('uses the root handle for the `{}` a transactions-off adapter leaves', async () => {
+    const fake = fakeDrizzle([{ rows: [] }, { rows: [] }])
+    const payload = payloadFixture({
+      db: { drizzle: fake.drizzle, sessions: {}, beginTransaction: () => Promise.resolve(null) },
+    })
+    const req = requestFixture({ payload })
+
+    await expect(initTransaction(req)).resolves.toBe(false)
+
+    const pending: unknown = req.transactionID
+
+    expect(pending).toBeInstanceOf(Promise)
+    await expect(pending).resolves.toBeNull()
+
+    const writtenBack: unknown = JSON.parse(JSON.stringify({ id: pending })).id
+
+    expect(writtenBack).toEqual({})
+
+    const insert = (on: PayloadRequest) =>
+      appendUserSession({ payload, userId: 1, sid: 'sid-1', createdAt, expiresAt, req: on })
+
+    await insert(req)
+    await insert(requestFixture({ payload, transactionID: {} }))
+
+    expect(fake.calls()).toBe(2)
+  })
+
   // The trap: falling back to the root handle here would autocommit the INSERT on another
   // connection, outside the caller's transaction and whatever row lock it is holding.
   it('throws when the request names a transaction with no live session', async () => {
     await expect(run({ req: requestFixture({ transactionID: 99 }) })).rejects.toThrow(
       /requires an active transaction/,
     )
+  })
+
+  // Payload's rollbackTransaction on a transaction withTransaction owns leaves its entry registered
+  // but ended, so the plain id still finds an entry.
+  it('throws when the request names a transaction Payload tried to end under its owner', async () => {
+    const root = fakeDrizzle([])
+    const payload = payloadFixture({
+      config: await testConfig(),
+      db: { name: 'postgres', drizzle: root.drizzle, sessions: {} },
+    })
+
+    const outcome = withTransaction(payload, async (req) => {
+      const id = await req.transactionID
+
+      if (id == null) throw new Error('the request holds no transaction')
+
+      const entry = payload.db.sessions?.[id]
+
+      delete payload.db.sessions?.[id]
+      await entry?.reject().catch(() => null)
+
+      await expect(
+        appendUserSession({
+          payload,
+          userId: 1,
+          sid: 'sid-1',
+          createdAt,
+          expiresAt,
+          req: requestFixture({ transactionID: id }),
+        }),
+      ).rejects.toThrow(/requires an active transaction/)
+    })
+
+    await expect(outcome).rejects.toMatchObject({ status: 503 })
+    expect(root.calls()).toBe(0)
   })
 })

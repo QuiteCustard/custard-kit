@@ -1,6 +1,7 @@
 import type { BasePayload, PayloadRequest } from 'payload'
 import { sql } from 'drizzle-orm'
-import { transactionDb } from './transaction-db.js'
+import { isOpenSession } from '../internal/open-session.js'
+import { requestTransactionID, transactionDb } from './transaction-db.js'
 
 /**
  * Add a session row for `userId` on an auth collection's `sessions` array field, dropping any that
@@ -63,11 +64,9 @@ export const appendUserSession = async ({
   // One statement, one round trip. A data-modifying CTE always runs to completion whether or not
   // the outer query reads it, and both halves see the same snapshot - so `max(_order)` counts the
   // rows being pruned. `_order` is a plain index here, not a unique one.
-  // Awaited because Payload leaves `transactionID` as a promise while the transaction is still
-  // being opened.
-  const transactionID = await req?.transactionID
+  const transactionID = await requestTransactionID(req)
 
-  if (transactionID != null && !payload.db.sessions?.[transactionID])
+  if (transactionID !== null && !isOpenSession(payload, transactionID))
     throw new Error('Session insertion requires an active transaction')
 
   await transactionDb(payload, transactionID).execute(sql`

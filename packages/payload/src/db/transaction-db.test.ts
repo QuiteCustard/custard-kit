@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { transactionDb } from './transaction-db.js'
-import { payloadFixture } from '@quitecustard/payload/payload.fixture.js'
+import { requestTransactionID, transactionDb } from './transaction-db.js'
+import { payloadFixture, requestFixture } from '@quitecustard/payload/payload.fixture.js'
 
 const rootHandle = { name: 'root' }
 const sessionHandle = { name: 'session' }
@@ -35,5 +35,28 @@ describe('transactionDb', () => {
     const sessionless = payloadFixture({ db: { drizzle: rootHandle } })
 
     expect(transactionDb(sessionless, 42)).toBe(rootHandle)
+  })
+})
+
+describe('requestTransactionID', () => {
+  it('reads a string or number id, awaiting a promise of one', async () => {
+    expect(await requestTransactionID(requestFixture({ transactionID: 'abc' }))).toBe('abc')
+    expect(await requestTransactionID(requestFixture({ transactionID: 42 }))).toBe(42)
+    expect(await requestTransactionID(requestFixture({ transactionID: Promise.resolve(42) }))).toBe(
+      42,
+    )
+  })
+
+  // Payload's population loader writes `{}` back where the id was a promise: a truthy value that
+  // names no transaction, so a `!= null` check reads it as one that has ended.
+  it('reads no transaction from {}, null, a promise of null, no id and no request', async () => {
+    const held = [
+      requestFixture({ transactionID: {} }),
+      requestFixture({ transactionID: Promise.resolve(null) }),
+      requestFixture({}),
+      undefined,
+    ]
+
+    expect(await Promise.all(held.map(requestTransactionID))).toEqual([null, null, null, null])
   })
 })

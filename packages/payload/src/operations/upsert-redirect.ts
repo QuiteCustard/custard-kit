@@ -1,16 +1,9 @@
-import { isRecord } from '@quitecustard/core/utils/is-record'
 import type { CollectionSlug, PayloadRequest } from 'payload'
+import { redirectReference } from '../documents/redirect-target.js'
 import { relId } from '../documents/resolve-ref.js'
 
 /** The document a redirect points at, stored as a reference rather than a URL. */
 export type RedirectTarget = { relationTo: CollectionSlug; value: number | string }
-
-/** The reference a `@payloadcms/plugin-redirects` row points at, or null for a URL row. */
-const referenceOf = (row: unknown): { relationTo: unknown; value: unknown } | null => {
-  if (!isRecord(row) || !isRecord(row.to) || !isRecord(row.to.reference)) return null
-
-  return { relationTo: row.to.reference.relationTo, value: row.to.reference.value }
-}
 
 /**
  * Deletes every redirect out of `path`, for a path a page has just started answering on. A
@@ -42,9 +35,9 @@ export const claimRedirectPath = async (
  * Points an old address at the document that used to live there, for a
  * `@payloadcms/plugin-redirects` collection.
  *
- * The target is stored as a reference, not a URL, and resolved to the document's current address
- * when the redirect is followed, so a document renamed twice leaves both old addresses pointing
- * straight at its page rather than building a chain.
+ * The target is stored as a reference, not a URL (a row it repoints loses its custom URL), and
+ * resolved to the document's current address when the redirect is followed, so a document renamed
+ * twice leaves both old addresses pointing straight at its page rather than building a chain.
  *
  * `current` is where the document lives after the change. Passing it is what stops a live address
  * from being a redirect source, the shape that redirects a page to itself forever: renaming back
@@ -87,7 +80,7 @@ export const upsertRedirect = async ({
     })
 
     for (const row of docs) {
-      const reference = referenceOf(row)
+      const reference = redirectReference(row)
       const pointsHere =
         reference?.relationTo === to.relationTo && relId(reference.value) === to.value
 
@@ -110,7 +103,9 @@ export const upsertRedirect = async ({
     req,
   })
 
-  const data = { from, to: { type: 'reference', reference: to } }
+  // An update keeps any `to` key `data` leaves out, so `url` is nulled for the row to hold one
+  // target.
+  const data = { from, to: { type: 'reference', reference: to, url: null } }
   const row = existing.docs[0]
 
   if (row) await payload.update({ collection: redirects, id: row.id, data, req })

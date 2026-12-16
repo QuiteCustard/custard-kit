@@ -13,6 +13,7 @@ import {
   testConfig,
 } from '@quitecustard/payload/database.fixture.js'
 import {
+  answerMarker,
   fakeDrizzle,
   payloadFixture,
   requestFixture,
@@ -63,7 +64,7 @@ const fakePayload = ({
     work: (tx: { execute: typeof session.drizzle.execute }) => Promise<T>,
   ): Promise<T> => {
     try {
-      const result = await work({ execute: session.drizzle.execute })
+      const result = await work({ execute: answerMarker(session.drizzle.execute) })
 
       ended.push('commit')
 
@@ -81,11 +82,49 @@ const fakePayload = ({
     db: {
       deleteVersions: record('versions', false),
       deleteMany: record('rows', failOnRows),
-      ...(transactions ? { drizzle: { transaction }, sessions: {} } : {}),
+      ...(transactions ? { name: 'postgres', drizzle: { transaction }, sessions: {} } : {}),
     },
   })
 
   return { calls, ended, payload }
+}
+
+/**
+ * A Payload on an adapter with Payload's own transactions and no drizzle, as MongoDB's: each
+ * transaction it begins, commits or rolls back is logged by id.
+ */
+const sessionPayload = (options: { failOnRows?: boolean } = {}) => {
+  const fake = fakePayload(options)
+  const log: string[] = []
+  const sessions: Record<string, object> = { caller: {} }
+  let opened = 0
+
+  const end = (verb: string) => (id: unknown) => {
+    log.push(`${verb} ${String(id)}`)
+
+    if (typeof id === 'string') delete sessions[id]
+
+    return Promise.resolve()
+  }
+
+  Object.assign(fake.payload.db, {
+    name: 'mongoose',
+    sessions,
+    // Resolves a macrotask later, as a driver does, so concurrent calls interleave.
+    beginTransaction: async () => {
+      const id = `session-${++opened}`
+
+      log.push(`begin ${id}`)
+      sessions[id] = {}
+      await new Promise((resolve) => setTimeout(resolve, 1))
+
+      return id
+    },
+    commitTransaction: end('commit'),
+    rollbackTransaction: end('rollback'),
+  })
+
+  return { ...fake, log }
 }
 
 describe('deleteManyWithVersions', () => {
@@ -177,6 +216,24 @@ describe('deleteManyWithVersions', () => {
     await expect(outcome).resolves.toBeUndefined()
   })
 
+  // A cascade hook's request on a site with transactions off can hold `{}` in place of an id.
+  it('opens its own transaction for a caller request holding {} as its id', async () => {
+    const { calls, ended, payload } = fakePayload({ transactions: true })
+
+    await deleteManyWithVersions({
+      payload,
+      collection: 'pages',
+      ids: [1],
+      req: requestFixture({ transactionID: {} }),
+    })
+
+    expect(calls.map((call) => call.transactionID)).toEqual([
+      expect.any(String),
+      calls[0]?.transactionID,
+    ])
+    expect(ended).toEqual(['commit'])
+  })
+
   // A request whose transaction has gone would otherwise fall back to the pool and autocommit.
   it('refuses a caller request whose transaction has ended', async () => {
     const { calls, payload } = fakePayload({ transactions: true })
@@ -192,13 +249,158 @@ describe('deleteManyWithVersions', () => {
     expect(calls).toEqual([])
   })
 
-  it('runs both deletes on the caller’s request when the adapter has no drizzle transactions', async () => {
+  // Both deletes have to land or neither, on MongoDB as on Postgres.
+  it('runs both deletes in a transaction of Payload’s own on an adapter without drizzle', async () => {
+    const { calls, log, payload } = sessionPayload()
+
+    await deleteManyWithVersions({ payload, collection: 'pages', ids: [1] })
+
+    expect(calls.map((call) => call.transactionID)).toEqual(['session-1', 'session-1'])
+    expect(log).toEqual(['begin session-1', 'commit session-1'])
+  })
+
+  it('rolls Payload’s transaction back and rethrows when a delete fails', async () => {
+    const { calls, log, payload } = sessionPayload({ failOnRows: true })
+
+    await expect(
+      deleteManyWithVersions({ payload, collection: 'pages', ids: [1] }),
+    ).rejects.toThrow('rows failed')
+    expect(calls.map((call) => call.kind)).toEqual(['versions', 'rows'])
+    expect(log).toEqual(['begin session-1', 'rollback session-1'])
+  })
+
+  it('leaves a caller’s Payload transaction to the caller, on success and on failure', async () => {
+    const succeeding = sessionPayload()
+    const failing = sessionPayload({ failOnRows: true })
+    const req = requestFixture({ transactionID: 'caller' })
+
+    await deleteManyWithVersions({
+      payload: succeeding.payload,
+      collection: 'pages',
+      ids: [1],
+      req,
+    })
+    await expect(
+      deleteManyWithVersions({ payload: failing.payload, collection: 'pages', ids: [1], req }),
+    ).rejects.toThrow('rows failed')
+
+    expect(succeeding.calls.map((call) => call.transactionID)).toEqual(['caller', 'caller'])
+    expect([succeeding.log, failing.log]).toEqual([[], []])
+    expect(req.transactionID).toBe('caller')
+  })
+
+  it('opens Payload’s transaction for a caller request holding none', async () => {
+    const { calls, log, payload } = sessionPayload()
+
+    await deleteManyWithVersions({
+      payload,
+      collection: 'pages',
+      ids: [1],
+      req: requestFixture({ context: { quiet: true } }),
+    })
+
+    expect(calls.map((call) => call.transactionID)).toEqual(['session-1', 'session-1'])
+    expect(log).toEqual(['begin session-1', 'commit session-1'])
+  })
+
+  it('runs both deletes in the caller’s transaction when the adapter has no drizzle transactions', async () => {
     const { calls, payload } = fakePayload()
-    const req = requestFixture({ transactionID: 7 })
+    const user = { id: 3, collection: 'users' }
+    const req = requestFixture({ transactionID: 7, user })
+
+    Object.assign(payload.db, { sessions: { 7: {} } })
 
     await deleteManyWithVersions({ payload, collection: 'pages', ids: [1], req })
 
-    expect(calls.map((call) => call.req)).toEqual([req, req])
+    expect(calls.map((call) => call.transactionID)).toEqual([7, 7])
+    expect(calls.map((call) => Reflect.get(Object(call.req), 'user'))).toEqual([user, user])
+    expect(calls.every((call) => call.req !== req)).toBe(true)
+  })
+
+  // Payload's population loader leaves `{}` where a promise id was; it is no transaction, and
+  // initTransaction would take any truthy id for the caller's and commit nothing.
+  it('opens Payload’s transaction for a caller request holding {} as its id', async () => {
+    const { calls, log, payload } = sessionPayload()
+
+    await deleteManyWithVersions({
+      payload,
+      collection: 'pages',
+      ids: [1],
+      req: requestFixture({ transactionID: {} }),
+    })
+
+    expect(calls.map((call) => call.transactionID)).toEqual(['session-1', 'session-1'])
+    expect(log).toEqual(['begin session-1', 'commit session-1'])
+  })
+
+  // Payload's createLocalReq hands back the caller's own request, and initTransaction writes its
+  // pending id there, where a concurrent call sharing the request would take it for the caller's.
+  it('keeps concurrent calls sharing one caller request in transactions of their own', async () => {
+    const { calls, log, payload } = sessionPayload()
+    const req = requestFixture({ context: { quiet: true } })
+    const { deleteMany, deleteVersions } = payload.db
+
+    // Each delete takes a few milliseconds, as a database round trip does.
+    const slow =
+      <Args>(write: (args: Args) => Promise<unknown>) =>
+      async (args: Args) => {
+        await write(args)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+
+    Object.assign(payload.db, {
+      deleteMany: slow(deleteMany),
+      deleteVersions: slow(deleteVersions),
+    })
+
+    await Promise.all([
+      deleteManyWithVersions({ payload, collection: 'pages', ids: [1], req }),
+      deleteManyWithVersions({ payload, collection: 'pages', ids: [2], req }),
+    ])
+
+    const idsIn = (transactionID: string) =>
+      calls
+        .filter((call) => call.transactionID === transactionID)
+        .map((call) => JSON.stringify(call.where))
+    const [first, second] = [idsIn('session-1'), idsIn('session-2')]
+
+    expect(first).toHaveLength(2)
+    expect(second).toHaveLength(2)
+    expect(
+      first.every((where) => where.includes('[1]')) ||
+        first.every((where) => where.includes('[2]')),
+    ).toBe(true)
+    expect([...log].sort()).toEqual([
+      'begin session-1',
+      'begin session-2',
+      'commit session-1',
+      'commit session-2',
+    ])
+    expect(req.transactionID).toBeUndefined()
+  })
+
+  it('leaves the caller’s request as it was', async () => {
+    const { payload } = sessionPayload()
+    const req = requestFixture({ transactionID: {}, context: { quiet: true } })
+
+    await deleteManyWithVersions({ payload, collection: 'pages', ids: [1], req })
+
+    expect(req.transactionID).toEqual({})
+  })
+
+  it('refuses a caller request naming a Payload transaction that has ended', async () => {
+    const { calls, log, payload } = sessionPayload()
+
+    await expect(
+      deleteManyWithVersions({
+        payload,
+        collection: 'pages',
+        ids: [1],
+        req: requestFixture({ transactionID: 'ended' }),
+      }),
+    ).rejects.toMatchObject({ status: 503 })
+    expect(calls).toEqual([])
+    expect(log).toEqual([])
   })
 })
 

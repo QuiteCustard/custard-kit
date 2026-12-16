@@ -34,6 +34,11 @@ shows on hover — this page is the map, not the reference.
 - `locale-record` — flattens a `locale: 'all'` read into `Partial<Record<Locale, string>>`
 - `published-where` — the published clause, stated once so a bypassing read and the access rule
   cannot drift apart
+- `redirect-target` — `redirectTarget(row)`: where a `@payloadcms/plugin-redirects` row sends a
+  visitor, `{ kind: 'reference', reference }` or `{ kind: 'url', url }`, from the target `to.type`
+  names (the URL only on a row without a type, when it has one). `redirectReference(row)` returns
+  just the document, and `followsReferenceSql(alias)` is the same rule as a Postgres condition on
+  `to_type` and `to_url`, for raw queries that join `redirects_rels`
 - `collection-versions` — `draftVersions(maxPerDoc?)`: the autosave + schedulePublish shape
 - `lexical-plain-text` — `lexicalPlainText` / `lexicalNodeText`: a rich text value as plain text,
   one block per line, for search indexes and excerpts
@@ -104,28 +109,44 @@ collections must not receive one.
 
 ### `db/` — raw SQL, transactions and bulk operations
 
-Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-orm` peers.
+Postgres only (an adapter whose `name` is `'postgres'`; SQLite's drizzle adapter does not
+count), and the only folder needing the `@payloadcms/drizzle` + `drizzle-orm` peers.
 
 - `transaction` — `withTransaction(payload, work, {req, retryTransient, retryDeadline})`: runs
-  `work` in one transaction on a request of its own, or in the caller's when `req` holds one. Throws
-  instead of reporting success when a statement inside `work` failed and was caught (Postgres rolls
-  that back at COMMIT without an error), and from every await of the request's transaction once it
-  has ended, so a late write never autocommits. `retryTransient` reruns database-only `work` on a
-  refused lock wait (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s.
-  `hasDrizzleTransactions(payload)` says whether the adapter can run it.
+  `work` in one transaction on a view of the caller's request (headers, method, user, context;
+  the view keeps its top-level properties to itself, while the objects under them, such as `user`,
+  `context` and `query`, stay the caller's), or in the caller's transaction when `req` holds one.
+  A transaction of its own opens with the adapter's `transactionOptions` (isolation level), as
+  Payload's own do. Throws instead of reporting success when a statement inside `work` failed and
+  was caught (Postgres rolls that back at COMMIT without an error), including one `work` left
+  running when it returned, and when `work` sent a COMMIT, ROLLBACK or END of its own, chained or
+  followed by a BEGIN, or a RESET ALL (what that committed stays, and it never reruns). Once
+  `work` settles the transaction takes nothing more from it: every await of the request's
+  transaction and every statement on a handle taken from it (`transactionDb`, the adapter's
+  session, a query builder) throws a 503, so a late write never autocommits on the pool or runs on
+  the released connection. `retryTransient` reruns database-only `work` on a refused lock wait
+  (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s, also when `work`
+  caught it. `hasDrizzleTransactions(payload)` says whether the adapter can run it.
   `withTransactionSettings(adapter, { lock_timeout: '10s' })` wraps the site's database adapter so
-  every transaction begins with those settings (`set_config(name, value, true)`): Payload's own
-  `beginTransaction` and every `withTransaction`, and so the advisory locks, the sync lock and
-  `deleteManyWithVersions`. A joined caller's transaction is left as its owner set it. A
-  `lock_timeout` is what gives `retryTransient` a 55P03 to rerun
+  every transaction begins with those settings (`SET LOCAL`, so `work` can still open with
+  `SET TRANSACTION`): Payload's own `beginTransaction` and every `withTransaction`, and so the
+  advisory locks, the sync lock and `deleteManyWithVersions`. A list-valued parameter takes an
+  array (`{ search_path: ['app', 'public'] }`); a comma-separated string for one is refused, as
+  are names under `custard_kit`. A joined caller's transaction is left as its owner set it.
+  Wrapping twice applies both sets (the outer wins a shared name), and another wrapper may spread
+  the adapter instance. A `lock_timeout` is what gives `retryTransient` a 55P03 to rerun
 - `transaction-db` — the drizzle handle bound to an open transaction, so raw SQL commits with the
-  local-API writes around it instead of running on a separate connection
+  local-API writes around it instead of running on a separate connection, and
+  `requestTransactionID(req)`: the request's id awaited, or null for anything that is not a string
+  or number (the `{}` Payload's population loader can leave there included)
 - `sessions` — `appendUserSession`: a race-safe INSERT onto an auth collection's session array
 - `advisory-lock` — Postgres advisory locks on a named key (`team-record:12`):
   `holdAdvisoryLock(payload, transactionID, key)` on the caller's transaction,
   `withAdvisoryLock(payload, key, run)` in a `withTransaction` transaction of its own that retries
-  a busy lock and is handed to `run` as its request id (`req: { transactionID }` keeps `run`'s work
-  on the lock's connection; `await transactionID` gives `transactionDb` its plain id),
+  a busy lock and is handed to `run(transactionID, req)`: pass `req` to every Local API call to keep
+  `run`'s work on the lock's connection (a request built around `transactionID` loses it to
+  Payload's rollback on the first Local API error, and the next write escapes the lock);
+  `await transactionID` gives `transactionDb` its plain id,
   `withAdvisoryLocks(payload, keys, run)`, the same for a set of keys taken in sorted order, and
   `advisoryLockSql(key)` for a raw drizzle transaction
 - `sync-lock` — `createSyncLock({slug, table, staleMs})`: single-flight locking for a long job, as a
@@ -133,7 +154,9 @@ Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-
 - `orphan-cleanup` — `findDeletableIds`, with guard rails that refuse rather than return everything,
   and `fkTablesReferencing`, the foreign-key reflection it is built on
 - `delete-many-with-versions` — bulk delete that also purges the version snapshots the FK leaves behind,
-  both in one `withTransaction` transaction (the caller's when `req` holds one)
+  both in one `withTransaction` transaction (the caller's when `req` holds one); on an adapter
+  without drizzle transactions (MongoDB), in Payload's own transaction instead. Either way a `req`
+  naming a transaction that has ended is refused
 - `sql-result` — `resultRows` / `rowCount` across driver response shapes
 - `external-ref` — provenance fields plus the partial-unique index that lets an importer upsert on
   `(source, id)` instead of duplicating docs on every run, and per-parent slug uniqueness for
@@ -153,7 +176,9 @@ Postgres only, and the only folder needing the `@payloadcms/drizzle` + `drizzle-
 - `after-response` — defer non-critical work past the response, falling back to inline outside a request
 - `run-queued-jobs` — drains the Payload job queue, which nothing else does
 - `upsert-redirect` — points an old address at a document by reference in a
-  `@payloadcms/plugin-redirects` collection, never redirecting a live address to itself; and
+  `@payloadcms/plugin-redirects` collection, never redirecting a live address to itself. A row it
+  repoints loses its custom URL, so it holds one target, and it reads a row's target through
+  `redirectReference`; and
   `claimRedirectPath`, which clears every redirect out of an address a page now answers on
 - `redirect-on-slug-change` — `redirectOnSlugChange({path, hasPage, skip, redirects})`: an
   afterChange hook that keeps a page's old address alive when its document's slug changes

@@ -1,5 +1,5 @@
 import { vercelPostgresAdapter } from '@payloadcms/db-vercel-postgres'
-import { type BasePayload, buildConfig, getPayload } from 'payload'
+import { type BasePayload, buildConfig, type DatabaseAdapterObj, getPayload } from 'payload'
 import { type TransactionSettings, withTransactionSettings } from './db/transaction.js'
 
 const readDatabaseUrl = () => {
@@ -20,23 +20,36 @@ export const databaseUrl = readDatabaseUrl()
 
 const localHosts = ['localhost', '127.0.0.1']
 
+/** How the test adapter is built. */
+export type TestAdapterOptions = {
+  /** Settings the adapter applies to every transaction, through `withTransactionSettings`. */
+  transactionSettings?: TransactionSettings
+  /** The adapter's own `transactionOptions`, as Payload passes them to every transaction. */
+  transactionOptions?: { isolationLevel?: 'read committed' | 'repeatable read' | 'serializable' }
+  /** Wraps the finished adapter, as a site's config might. */
+  wrapAdapter?: (adapter: DatabaseAdapterObj) => DatabaseAdapterObj
+}
+
 /**
  * A sanitised config with no collections, on a Postgres adapter that connects only once
  * `getPayload` initialises it: what `createLocalReq` reads, for a test that fakes the database.
- * With `transactionSettings`, the adapter applies them to every transaction.
  */
 export const testConfig = async (
   connectionString = 'postgres://localhost/unused',
-  transactionSettings?: TransactionSettings,
+  { transactionSettings, transactionOptions, wrapAdapter }: TestAdapterOptions = {},
 ) => {
   const adapter = vercelPostgresAdapter({
     pool: { connectionString },
     push: false,
     disableCreateDatabase: true,
+    transactionOptions,
   })
+  const withSettings = transactionSettings
+    ? withTransactionSettings(adapter, transactionSettings)
+    : adapter
 
   return await buildConfig({
-    db: transactionSettings ? withTransactionSettings(adapter, transactionSettings) : adapter,
+    db: wrapAdapter ? wrapAdapter(withSettings) : withSettings,
     secret: 'custard-kit-database-tests',
     telemetry: false,
     typescript: { autoGenerate: false },
@@ -50,9 +63,9 @@ export const testConfig = async (
  * caches one instance per key.
  */
 export const startTestPayload = async ({
-  transactionSettings,
   key,
-}: { transactionSettings?: TransactionSettings; key?: string } = {}): Promise<BasePayload> => {
+  ...adapterOptions
+}: TestAdapterOptions & { key?: string } = {}): Promise<BasePayload> => {
   if (!databaseUrl) throw new Error('database tests: no CUSTARD_KIT_TEST_DATABASE_URL')
 
   const url = new URL(databaseUrl)
@@ -63,7 +76,7 @@ export const startTestPayload = async ({
   console.info(`database tests: connecting to ${url.host}${url.pathname}`)
 
   return getPayload({
-    config: await testConfig(databaseUrl, transactionSettings),
+    config: await testConfig(databaseUrl, adapterOptions),
     disableOnInit: true,
     key,
   })

@@ -1,3 +1,6 @@
+import { sql } from 'drizzle-orm'
+import { drizzle, type NodePgClient } from 'drizzle-orm/node-postgres'
+import { isRecord } from '@quitecustard/core/utils/is-record'
 import type {
   Access,
   BasePayload,
@@ -88,12 +91,15 @@ export const afterChangeArgs = (args: {
     data: {},
   }) as unknown as Parameters<CollectionAfterChangeHook>[0]
 
-/** A request carrying only the parts a helper under test reads. */
+/**
+ * A request carrying only the parts a helper under test reads. `transactionID` also takes what
+ * Payload can leave there that its type does not admit: a promise of null, or `{}`.
+ */
 export const requestFixture = (parts: {
   user?: unknown
   query?: Record<string, unknown>
   payload?: unknown
-  transactionID?: number | string | Promise<number | string>
+  transactionID?: number | string | Promise<number | string | null> | Record<string, never>
   context?: Record<string, unknown>
 }): PayloadRequest => ({ context: {}, ...parts }) as unknown as PayloadRequest
 
@@ -113,6 +119,65 @@ export const authConfigFixture = (
 
 /** A config to hand `setSiteConfig` where `getPayload` is mocked and never reads it. */
 export const siteConfigFixture = {} as unknown as SanitizedConfig
+
+/** A drizzle statement's text, nested fragments included, with `$` where a value is bound. */
+const statementText = (query: unknown): string => {
+  const text: string[] = []
+
+  const walk = (chunk: unknown) => {
+    if (isRecord(chunk) && Array.isArray(chunk.queryChunks)) chunk.queryChunks.forEach(walk)
+    else if (isRecord(chunk) && Array.isArray(chunk.value)) text.push(chunk.value.join(''))
+    else text.push('$')
+  }
+
+  walk(query)
+
+  return text.join('')
+}
+
+const setMarker = /^SET LOCAL custard_kit\.tx = '([^']*)'(?:; )?/
+const readMarker = "current_setting('custard_kit.tx', true)"
+
+/**
+ * A transaction handle's `execute`, answering `withTransaction`'s marker as Postgres does inside
+ * the block it opened: the opening statement sets it and the closing read returns it. Settings sent
+ * with the marker reach `execute` without it. The read reaches `execute` only after a statement
+ * failed, as Postgres refuses every statement on an aborted transaction, so the stand-in's own
+ * failure (or answer) decides it; otherwise it is answered here.
+ */
+export const answerMarker = (execute: (query: unknown) => Promise<unknown>) => {
+  let marker: string | null = null
+  let lastFailed = false
+
+  return async (query: unknown): Promise<unknown> => {
+    const text = statementText(query)
+    const opening = setMarker.exec(text)
+
+    if (opening) {
+      marker = opening[1] ?? null
+
+      const rest = text.slice(opening[0].length)
+
+      return rest === '' ? { rows: [] } : await execute(sql.raw(rest))
+    }
+
+    const read = text.includes(readMarker)
+
+    if (read && !lastFailed) return { rows: [{ marker }] }
+
+    try {
+      const result = await execute(query)
+
+      lastFailed = false
+
+      return read ? { rows: [{ marker }] } : result
+    } catch (error) {
+      lastFailed = true
+
+      throw error
+    }
+  }
+}
 
 /**
  * A `payload.db.drizzle` stand-in that answers `execute` from a queued list and records the SQL it
@@ -137,7 +202,30 @@ export const fakeDrizzle = (responses: unknown[]) => {
   // A transaction runs its callback against a handle drawing from the SAME queue, so a test writes
   // one list of responses in the order the statements are actually issued.
   const transaction = <T>(work: (tx: { execute: typeof execute }) => Promise<T>) =>
-    work({ execute })
+    work({ execute: answerMarker(execute) })
 
   return { statements, calls: () => call, drizzle: { execute, transaction } }
+}
+
+/**
+ * Real drizzle (node-postgres) on a stand-in client: every statement drizzle sends reaches
+ * `answer` as its SQL text, and is logged in `sent`, whether `answer` returns or throws. Drizzle
+ * runs a transaction on a client that is no pool as `begin` ... `commit` on that same client.
+ * `schema`'s tables get relational `query` builders, as Payload's do.
+ */
+export const drizzleOnFakeClient = (
+  answer: (text: string) => unknown,
+  schema: Record<string, unknown> = {},
+) => {
+  const sent: string[] = []
+
+  const query = async (config: unknown) => {
+    const text = isRecord(config) && typeof config.text === 'string' ? config.text : String(config)
+
+    sent.push(text)
+
+    return answer(text) ?? { rows: [], rowCount: 0, fields: [] }
+  }
+
+  return { sent, drizzle: drizzle({ client: { query } as unknown as NodePgClient, schema }) }
 }

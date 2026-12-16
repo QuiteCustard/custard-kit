@@ -1,6 +1,7 @@
-import type { BasePayload } from 'payload'
+import type { BasePayload, PayloadRequest } from 'payload'
 import { sql, type SQL } from 'drizzle-orm'
 import { isRecord } from '@quitecustard/core/utils/is-record'
+import { isOpenSession } from '../internal/open-session.js'
 import { resultRows } from './sql-result.js'
 import { transactionDb } from './transaction-db.js'
 import { hasDrizzleTransactions, withTransaction } from './transaction.js'
@@ -36,29 +37,52 @@ export const holdAdvisoryLock = async (
   transactionID: number | string | null | undefined,
   key: string,
 ): Promise<void> => {
-  const open = transactionID != null && payload.db.sessions?.[transactionID] !== undefined
-
-  if (!open) throw new Error(`Advisory lock "${key}" needs an open transaction`)
+  if (!isOpenSession(payload, transactionID))
+    throw new Error(`Advisory lock "${key}" needs an open transaction`)
 
   await transactionDb(payload, transactionID).execute(advisoryLockSql(key))
 }
 
 /**
- * The transaction scoping a lock, handed to `run`: null when the adapter has no drizzle
- * transactions. It is `withTransaction`'s request id: pass it on as `req: { transactionID }` and
- * the Local API runs on the lock's own connection, so a holder takes one pooled connection, not
- * two; await it for the plain id `transactionDb` and `holdAdvisoryLock` take. Once the lock's
- * transaction has ended, every await of it throws, so a late write fails instead of autocommitting.
+ * The transaction scoping a lock, handed to `run` as its first argument: null when the adapter has
+ * no drizzle transactions. Await it for the plain id `transactionDb` and `holdAdvisoryLock` take.
+ * Once the lock's transaction has ended, every await of it throws, so a late write fails instead
+ * of autocommitting.
  */
 export type LockTransaction = Promise<number | string> | null
 
 /**
+ * The work run under a lock. `req` is the lock transaction's request (`withTransaction`'s), or
+ * undefined when the adapter has no drizzle transactions: pass it to every Local API call, and the
+ * call runs on the lock's own connection, so a holder takes one pooled connection, not two. Build
+ * no request of its own around `transactionID`: Payload's population loader writes the plain id
+ * back onto such a request, a Local API error then has Payload roll the lock's transaction back
+ * through it and drop the id, and the next write on it opens a transaction of its own outside the
+ * lock. `req` keeps its id.
+ */
+export type LockedRun<Result> = (
+  transactionID: LockTransaction,
+  req: PayloadRequest | undefined,
+) => Promise<Result>
+
+/**
  * Runs `run` while holding an advisory lock on `key`, in a transaction of its own that scopes the
  * lock (`withTransaction`'s): `run`'s own writes go wherever it sends them, that transaction
- * (`run`'s argument) included. The transaction commits once `run` returns and rolls back once it
- * throws; it also throws, committing nothing, when a statement on it failed even though `run`
- * caught the error, and when the COMMIT fails. Without drizzle transactions (a non-Postgres
- * adapter), `run` runs unlocked and is handed null.
+ * (`run`'s arguments: its id and its request) included. The transaction commits once `run`
+ * returns and rolls back once it throws; it also throws, committing nothing, when a statement on
+ * it failed even though `run` caught the error, and when the COMMIT fails. A COMMIT or ROLLBACK
+ * that `run` sends itself, chained or followed by a BEGIN, releases the lock while `run` carries
+ * on; it throws then too, but what `run` wrote stays, as `withTransaction` describes. Without
+ * drizzle transactions (a non-Postgres adapter), `run` runs unlocked and is handed null and no
+ * request.
+ *
+ * ```ts
+ * await withAdvisoryLock(payload, `team-record:${id}`, async (_transactionID, req) => {
+ *   const team = await payload.findByID({ collection: 'teams', id, req })
+ *
+ *   return payload.update({ collection: 'teams', id, data: nextRecord(team), req })
+ * })
+ * ```
  *
  * A busy lock is retried with backoff until it is free, never skipped. Throws when it is still
  * held after two minutes.
@@ -73,7 +97,7 @@ export type LockTransaction = Promise<number | string> | null
 export const withAdvisoryLock = async <Result>(
   payload: BasePayload,
   key: string,
-  run: (transactionID: LockTransaction) => Promise<Result>,
+  run: LockedRun<Result>,
 ): Promise<Result> => await withAdvisoryLocks(payload, [key], run)
 
 /**
@@ -94,9 +118,9 @@ export const withAdvisoryLock = async <Result>(
 export const withAdvisoryLocks = async <Result>(
   payload: BasePayload,
   keys: readonly string[],
-  run: (transactionID: LockTransaction) => Promise<Result>,
+  run: LockedRun<Result>,
 ): Promise<Result> => {
-  if (!hasDrizzleTransactions(payload)) return await run(null)
+  if (!hasDrizzleTransactions(payload)) return await run(null, undefined)
 
   const sortedKeys = [...new Set(keys)].sort()
   const deadline = Date.now() + waitMs
@@ -118,7 +142,7 @@ export const withAdvisoryLocks = async <Result>(
 const runIfLocksFree = async <Result>(
   payload: BasePayload,
   sortedKeys: string[],
-  run: (transactionID: LockTransaction) => Promise<Result>,
+  run: LockedRun<Result>,
 ): Promise<{ result: Result } | { busy: string }> => {
   // Thrown to roll the attempt back, so the keys it did take are released at once.
   const busyRefusal = new Error('Advisory lock busy')
@@ -135,7 +159,7 @@ const runIfLocksFree = async <Result>(
 
       if (attempt.busy !== undefined) throw busyRefusal
 
-      return await run(transactionID)
+      return await run(transactionID, req)
     })
 
     return { result }

@@ -2,6 +2,7 @@ import type { SanitizedConfig } from 'payload'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSyncLock } from './sync-lock.js'
 import { testConfig } from '@quitecustard/payload/database.fixture.js'
+import { isRecord } from '@quitecustard/core/utils/is-record'
 import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
 
 let config: SanitizedConfig
@@ -24,7 +25,7 @@ const lockPayload = (
 
   const payload = payloadFixture({
     config,
-    db: { drizzle: fake.drizzle, sessions: {} },
+    db: { name: 'postgres', drizzle: fake.drizzle, sessions: {} },
     findGlobal: () => Promise.resolve(global),
     updateGlobal: async ({ data, req }: { data: unknown; req?: { transactionID?: unknown } }) => {
       onUpdate?.(data, await req?.transactionID)
@@ -59,8 +60,8 @@ describe('acquire', () => {
   })
 
   // The fallback path issues the advisory lock, then retries the same UPDATE, before falling back
-  // to the read-then-write seed. withTransaction's `SELECT 1` closes it.
-  const fallback = (retry: unknown) => [notClaimed, { rows: [] }, retry, { rows: [] }]
+  // to the read-then-write seed. fakeDrizzle answers withTransaction's own marker statements.
+  const fallback = (retry: unknown) => [notClaimed, { rows: [] }, retry]
 
   it('reports who holds a lock it could not claim', async () => {
     const { payload } = lockPayload(fallback(notClaimed), {
@@ -87,7 +88,7 @@ describe('acquire', () => {
     await createSyncLock().acquire(payload, 'runner-2')
 
     expect(fake.statements.join(' ')).toContain('pg_advisory_xact_lock')
-    expect(fake.calls()).toBe(4)
+    expect(fake.calls()).toBe(3)
   })
 
   // Payload creates a global's row lazily on first write, so before the first-ever run there is
@@ -118,16 +119,20 @@ describe('acquire', () => {
   // Postgres answers COMMIT on an aborted transaction with ROLLBACK and no error, so a claim whose
   // transaction aborted must not report success.
   it('throws when its transaction aborted before the commit', async () => {
-    const fake = fakeDrizzle([notClaimed, { rows: [] }, claimed])
+    // The outer UPDATE, then withTransaction's marker, the advisory lock and the retried UPDATE.
+    const fake = fakeDrizzle([notClaimed, { rows: [] }, { rows: [] }, claimed])
     const aborted = Object.assign(new Error('current transaction is aborted'), { code: '25P02' })
-    let call = 0
 
+    // Postgres reports the abort at the next statement, withTransaction's closing read.
     const execute = (query: unknown) =>
-      ++call === 3 ? Promise.reject(aborted) : fake.drizzle.execute(query)
+      isRecord(query) && JSON.stringify(query.queryChunks).includes('current_setting')
+        ? Promise.reject(aborted)
+        : fake.drizzle.execute(query)
 
     const payload = payloadFixture({
       config,
       db: {
+        name: 'postgres',
         sessions: {},
         drizzle: {
           execute: fake.drizzle.execute,

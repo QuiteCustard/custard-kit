@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { isRecord } from '@quitecustard/core/utils/is-record'
 import { requestFixture } from '../payload.fixture.js'
 import { claimRedirectPath, upsertRedirect } from './upsert-redirect.js'
 
@@ -36,10 +37,15 @@ const redirectsStore = (rows: Row[] = []) => {
         1,
       )
     },
+    // Payload's update writes only the keys `data` holds: a key of the `to` group left out keeps
+    // its stored column, and an explicit null clears it.
     update: async ({ id, data }: { id: number; data: { from: string; to: unknown } }) => {
       const row = rows.find((r) => r.id === id)
 
-      if (row) Object.assign(row, data)
+      if (!row) return
+
+      row.from = data.from
+      row.to = isRecord(row.to) && isRecord(data.to) ? { ...row.to, ...data.to } : data.to
     },
     create: async ({ data }: { data: { from: string; to: unknown } }) => {
       rows.push({ id: nextId++, ...data })
@@ -52,6 +58,7 @@ const redirectsStore = (rows: Row[] = []) => {
 const reference = (relationTo: string, value: unknown) => ({
   type: 'reference',
   reference: { relationTo, value },
+  url: null,
 })
 
 describe('upsertRedirect', () => {
@@ -92,6 +99,23 @@ describe('upsertRedirect', () => {
 
   it('repoints a row already at the old address instead of adding another', async () => {
     const { rows, req } = redirectsStore([{ id: 4, from: '/teams/old', to: reference('teams', 2) }])
+
+    await upsertRedirect({
+      from: '/teams/old',
+      current: '/teams/new',
+      to: { relationTo: 'teams', value: 7 },
+      req,
+    })
+
+    expect(rows).toEqual([{ id: 4, from: '/teams/old', to: reference('teams', 7) }])
+  })
+
+  // The update keeps a `to` key it is not handed. A site that follows `url` whenever one is set
+  // would go on sending visitors to the editor's old custom address.
+  it('clears the custom url of a row it repoints at the document', async () => {
+    const { rows, req } = redirectsStore([
+      { id: 4, from: '/teams/old', to: { type: 'custom', url: '/sale' } },
+    ])
 
     await upsertRedirect({
       from: '/teams/old',
@@ -155,6 +179,28 @@ describe('upsertRedirect', () => {
     })
 
     expect(rows).toEqual(kept)
+  })
+
+  // A row's target is the one `to.type` names; a reference left behind on a custom row, or on a
+  // row with no type but a url, is not where it sends anyone.
+  it('reads a row’s target from its type, falling back to the url only without one', async () => {
+    const stale = { relationTo: 'teams', value: 7 }
+    const kept = [
+      { id: 1, from: '/teams/same', to: { type: 'custom', url: '/sale', reference: stale } },
+      { id: 2, from: '/teams/same', to: { url: '/promo', reference: stale } },
+      { id: 3, from: '/teams/same', to: { type: 'reference', reference: stale, url: '/x' } },
+      { id: 4, from: '/teams/same', to: { reference: stale } },
+    ]
+    const { rows, req } = redirectsStore([...kept])
+
+    await upsertRedirect({
+      from: '/teams/same',
+      current: '/teams/same',
+      to: { relationTo: 'teams', value: 7 },
+      req,
+    })
+
+    expect(rows.map(({ id }) => id)).toEqual([1, 2])
   })
 
   it('uses the redirects collection it is given', async () => {
