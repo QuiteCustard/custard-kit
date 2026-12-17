@@ -22,3 +22,21 @@ export const isOpenSession = (
 
   return session !== undefined && !refusedSessions.has(session)
 }
+
+// The ids of the transactions `withTransaction` closed most recently, oldest first. A lookup of
+// one would otherwise fall back to the pool and autocommit.
+const endedIDs = new Set<string>()
+const endedIDLimit = 10_000
+
+/** Records that `withTransaction` closed the transaction it gave `id`. */
+export const endTransactionID = (id: string): void => {
+  endedIDs.add(id)
+
+  const [oldest] = endedIDs
+
+  if (endedIDs.size > endedIDLimit && oldest !== undefined) endedIDs.delete(oldest)
+}
+
+/** Whether `transactionID` names a transaction `withTransaction` has closed. */
+export const isEndedTransactionID = (transactionID: unknown): boolean =>
+  typeof transactionID === 'string' && endedIDs.has(transactionID)

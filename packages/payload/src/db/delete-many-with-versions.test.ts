@@ -13,7 +13,7 @@ import {
   testConfig,
 } from '@quitecustard/payload/database.fixture.js'
 import {
-  answerMarker,
+  answerSavepoint,
   fakeDrizzle,
   payloadFixture,
   requestFixture,
@@ -64,7 +64,7 @@ const fakePayload = ({
     work: (tx: { execute: typeof session.drizzle.execute }) => Promise<T>,
   ): Promise<T> => {
     try {
-      const result = await work({ execute: answerMarker(session.drizzle.execute) })
+      const result = await work({ execute: answerSavepoint(session.drizzle.execute) })
 
       ended.push('commit')
 

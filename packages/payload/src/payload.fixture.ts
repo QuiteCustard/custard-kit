@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { sql } from 'drizzle-orm'
 import { drizzle, type NodePgClient } from 'drizzle-orm/node-postgres'
 import { isRecord } from '@quitecustard/core/utils/is-record'
@@ -135,42 +136,50 @@ const statementText = (query: unknown): string => {
   return text.join('')
 }
 
-const setMarker = /^SET LOCAL custard_kit\.tx = '([^']*)'(?:; )?/
-const readMarker = "current_setting('custard_kit.tx', true)"
+// withTransaction's savepoint statements, each sent with a read of when the transaction started.
+const openSavepoint = /(?:^|; )SAVEPOINT ck_[0-9a-f]{32}; SELECT [^;]+ AS started$/
+const releaseSavepoint = /^RELEASE SAVEPOINT ck_[0-9a-f]{32}; SELECT [^;]+ AS started$/
+const rollbackToSavepoint = /^ROLLBACK TO SAVEPOINT ck_[0-9a-f]{32}; SELECT [^;]+ AS started$/
+
+/** The answer to withTransaction's read of when the transaction started, as text. */
+export const startedRow = { rows: [{ started: '1765900000.123456' }] }
 
 /**
- * A transaction handle's `execute`, answering `withTransaction`'s marker as Postgres does inside
- * the block it opened: the opening statement sets it and the closing read returns it. Settings sent
- * with the marker reach `execute` without it. The read reaches `execute` only after a statement
- * failed, as Postgres refuses every statement on an aborted transaction, so the stand-in's own
- * failure (or answer) decides it; otherwise it is answered here.
+ * A transaction handle's `execute`, answering `withTransaction`'s savepoint as Postgres does inside
+ * the block it opened: setting it, releasing it while no statement has failed since, and rolling
+ * back to it, each answering the read of when the transaction started. Settings sent before the savepoint reach `execute`
+ * without it. The release reaches `execute` only after a statement failed, as Postgres refuses it
+ * on an aborted transaction, so the stand-in's own failure (or answer) decides it.
  */
-export const answerMarker = (execute: (query: unknown) => Promise<unknown>) => {
-  let marker: string | null = null
+export const answerSavepoint = (execute: (query: unknown) => Promise<unknown>) => {
   let lastFailed = false
 
   return async (query: unknown): Promise<unknown> => {
     const text = statementText(query)
-    const opening = setMarker.exec(text)
+    const opening = openSavepoint.exec(text)
 
     if (opening) {
-      marker = opening[1] ?? null
+      const rest = text.slice(0, opening.index)
 
-      const rest = text.slice(opening[0].length)
+      if (rest !== '') await execute(sql.raw(rest))
 
-      return rest === '' ? { rows: [] } : await execute(sql.raw(rest))
+      return startedRow
     }
 
-    const read = text.includes(readMarker)
+    if (rollbackToSavepoint.test(text)) {
+      lastFailed = false
 
-    if (read && !lastFailed) return { rows: [{ marker }] }
+      return startedRow
+    }
+
+    if (releaseSavepoint.test(text) && !lastFailed) return startedRow
 
     try {
       const result = await execute(query)
 
       lastFailed = false
 
-      return read ? { rows: [{ marker }] } : result
+      return result
     } catch (error) {
       lastFailed = true
 
@@ -202,7 +211,7 @@ export const fakeDrizzle = (responses: unknown[]) => {
   // A transaction runs its callback against a handle drawing from the SAME queue, so a test writes
   // one list of responses in the order the statements are actually issued.
   const transaction = <T>(work: (tx: { execute: typeof execute }) => Promise<T>) =>
-    work({ execute: answerMarker(execute) })
+    work({ execute: answerSavepoint(execute) })
 
   return { statements, calls: () => call, drizzle: { execute, transaction } }
 }
@@ -227,5 +236,43 @@ export const drizzleOnFakeClient = (
     return answer(text) ?? { rows: [], rowCount: 0, fields: [] }
   }
 
-  return { sent, drizzle: drizzle({ client: { query } as unknown as NodePgClient, schema }) }
+  return {
+    sent,
+    drizzle: drizzle({ client: { query } as unknown as NodePgClient, schema }),
+  }
+}
+
+/** Real drizzle (node-postgres) on `client`, whatever it is. */
+export const drizzleOn = (client: object) => drizzle({ client: client as NodePgClient })
+
+/**
+ * drizzleOnFakeClient on a stand-in pool, which drizzle tells by its constructor's name: each
+ * transaction runs on a client of its own from `connect`, an event emitter like pg's, which
+ * answers as the pool does. The pool emits 'acquire' with each client it hands out, as pg-pool
+ * does, and `clients` holds them all.
+ */
+export const drizzleOnFakePool = (
+  answer: (text: string) => unknown,
+  schema: Record<string, unknown> = {},
+) => {
+  const { sent, drizzle: onClient } = drizzleOnFakeClient(answer)
+  const query = onClient.$client.query
+  const clients: EventEmitter[] = []
+  const pool: EventEmitter = Object.create(
+    Object.create(EventEmitter.prototype, { constructor: { value: { name: 'FakePool' } } }),
+  )
+
+  Object.assign(pool, {
+    query,
+    connect: () => {
+      const client = Object.assign(new EventEmitter(), { query, release: () => {} })
+
+      clients.push(client)
+      pool.emit('acquire', client)
+
+      return Promise.resolve(client)
+    },
+  })
+
+  return { sent, clients, pool, drizzle: drizzle({ client: pool as NodePgClient, schema }) }
 }

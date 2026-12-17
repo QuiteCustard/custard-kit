@@ -18,7 +18,7 @@ import {
   testConfig,
 } from '@quitecustard/payload/database.fixture.js'
 import {
-  answerMarker,
+  answerSavepoint,
   fakeDrizzle,
   payloadFixture,
   requestFixture,
@@ -68,7 +68,7 @@ const lockPayload = (
     let result: T
 
     try {
-      result = await work({ execute: answerMarker(execute) })
+      result = await work({ execute: answerSavepoint(execute) })
     } catch (error) {
       ended.push('rollback')
 
@@ -651,6 +651,7 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
 
   // A request of run's own holding the plain id: Payload's rollback through it removes the
   // registry entry, and a lookup of the id would then fall back to the pool and autocommit.
+  // Drizzle reports the refusal as the cause of its own query error.
   it('refuses a write on the plain id once Payload rolled the lock’s transaction back', async () => {
     const outcome = withAdvisoryLock(payload, key('k2'), async (transactionID) => {
       const id = await transactionID
@@ -661,7 +662,7 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
       await payload.db.rollbackTransaction(id).catch(() => null)
       await expect(
         transactionDb(payload, id).execute(sql`INSERT INTO ${table} (label) VALUES ('late')`),
-      ).rejects.toMatchObject({ status: 503 })
+      ).rejects.toMatchObject({ cause: { status: 503 } })
       await expect(holdAdvisoryLock(payload, id, key('k3'))).rejects.toThrow(
         /needs an open transaction/,
       )
@@ -681,6 +682,30 @@ describe.skipIf(!databaseUrl)('withAdvisoryLocks on Postgres', () => {
     })
 
     await expect(insert(held, 'late')).rejects.toMatchObject({ status: 503 })
+    expect(await savedRows()).toEqual(['a'])
+  })
+
+  // An id with no open transaction would otherwise fall back to the pool and autocommit.
+  it('refuses a write on the plain id work kept, once the lock’s transaction has ended', async () => {
+    let late: Promise<unknown> | undefined
+
+    await withAdvisoryLock(payload, key('m'), async (transactionID) => {
+      const id = await transactionID
+
+      await insert(transactionID, 'a')
+      late = new Promise((resolve) => {
+        setTimeout(() => {
+          resolve(
+            (async () =>
+              await transactionDb(payload, id).execute(
+                sql`INSERT INTO ${table} (label) VALUES ('late')`,
+              ))(),
+          )
+        }, 20)
+      })
+    })
+
+    await expect(late).rejects.toMatchObject({ status: 503 })
     expect(await savedRows()).toEqual(['a'])
   })
 

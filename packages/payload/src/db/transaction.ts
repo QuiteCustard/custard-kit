@@ -11,9 +11,12 @@ import {
 } from 'payload'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { sleep } from '@quitecustard/core/utils/sleep'
-import { isOpenSession, refuseSession, transactionEnded } from '../internal/open-session.js'
-import { sendsTransactionControl } from '../internal/transaction-control.js'
-import { resultRows } from './sql-result.js'
+import {
+  endTransactionID,
+  isOpenSession,
+  refuseSession,
+  transactionEnded,
+} from '../internal/open-session.js'
 import { requestTransactionID, transactionDb } from './transaction-db.js'
 
 // The Postgres adapter's augmentation of `payload.db` (`drizzle`, `sessions`), as in transaction-db.
@@ -54,31 +57,31 @@ const isTransient = (error: unknown): boolean => {
 const isObject = (value: unknown): value is object =>
   (typeof value === 'object' && value !== null) || typeof value === 'function'
 
-/** What one transaction of `withTransaction`'s own records while it is open. */
-type Guard = {
-  /** Set once the transaction takes no more statements from `work`'s handles. */
+/** What one attempt of `withTransaction` records while its transaction is open. */
+type Attempt = {
+  /** Set once the transaction takes no more work: `work` settled, or Payload tried to end it. */
   ended: boolean
+  /**
+   * Drizzle's own closing statement, once withTransaction has ended the block itself: the session
+   * answers it without the connection.
+   */
+  closing?: 'commit' | 'rollback'
+  /** Set once the session refused a statement, which then never reached the transaction. */
+  refused?: boolean
   /** The contention failure that aborted the transaction, until a statement succeeds after it. */
   transient?: unknown
-  /** Set once the block `withTransaction` opened is found ended by `work`. */
-  blockEnded?: boolean
-  /**
-   * Set once `work` sends a statement that ends or begins a transaction block. When the marker
-   * can't be read after that (work's own later block aborted), the block counts as ended.
-   */
-  mayHaveEnded?: boolean
 }
 
-/** `pending`, recording a contention failure it rejects with on the guard. */
-const recordTransient = async (pending: unknown, guard: Guard): Promise<unknown> => {
+/** `pending`, recording a contention failure it rejects with on the attempt. */
+const recordTransient = async (pending: unknown, state: Attempt): Promise<unknown> => {
   try {
     const result: unknown = await pending
 
-    guard.transient = undefined
+    state.transient = undefined
 
     return result
   } catch (error) {
-    if (isTransient(error)) guard.transient = error
+    if (isTransient(error)) state.transient = error
 
     throw error
   }
@@ -87,144 +90,178 @@ const recordTransient = async (pending: unknown, guard: Guard): Promise<unknown>
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   isObject(value) && typeof Reflect.get(value, 'then') === 'function'
 
-/** The SQL text of a driver `query` call's first argument: a string, or a config with `text`. */
-const queryText = (query: unknown): string | null => {
-  if (typeof query === 'string') return query
+const isCallable = (value: unknown): value is (...args: unknown[]) => unknown =>
+  typeof value === 'function'
 
-  return isRecord(query) && typeof query.text === 'string' ? query.text : null
+/** The text of a statement handed to a client's `query`, or null for any other argument. */
+const queryText = (config: unknown): string | null => {
+  if (typeof config === 'string') return config
+
+  return isRecord(config) && typeof config.text === 'string' ? config.text : null
 }
 
 /**
- * The driver client, refusing every call once the transaction has ended, recording a contention
- * failure of a query it sends on the guard, and noting a transaction-control statement. Every
- * statement sent on `work`'s handles reaches the driver through here, a prepared query's included.
- * A call answering by callback is passed through as it is.
+ * Drizzle's own closing statement, answered without the connection once withTransaction has ended
+ * the block itself. Anything else throws the 503. Matched by its text once, so a literal `commit`
+ * or `rollback` that `work` sends after returning, before drizzle's, takes the answer, and drizzle's
+ * own then fails: withTransaction reports a failure over a committed transaction.
  */
-const guardClient = (client: object, guard: Guard): object =>
+const closingAnswer = (state: Attempt, config: unknown): Promise<unknown> => {
+  const closing = state.closing
+  const refused = closing === undefined || queryText(config) !== closing
+
+  state.refused ||= refused
+
+  if (refused) throw transactionEnded()
+
+  state.closing = undefined
+
+  return Promise.resolve({ command: closing.toUpperCase(), rowCount: null, rows: [], fields: [] })
+}
+
+/**
+ * `client` as the transaction's session sees it. While the transaction is open, `query` records
+ * the contention failures it rejects with. Once `work` has settled, or Payload tried to end the
+ * transaction, `query` throws a 503 `APIError`. This only refuses: whether the block is still
+ * withTransaction's own is decided by its savepoint.
+ */
+const sessionClient = (
+  client: object,
+  query: (...args: unknown[]) => unknown,
+  state: Attempt,
+): object =>
   new Proxy(client, {
-    get: (target, prop) => {
-      const value: unknown = Reflect.get(target, prop, target)
-
-      if (typeof value !== 'function') return value
-
-      return (...args: unknown[]) => {
-        if (guard.ended) throw transactionEnded()
-
-        const text = queryText(args[0])
-
-        if (text !== null && sendsTransactionControl(text)) guard.mayHaveEnded = true
-
-        const result: unknown = Reflect.apply(value, target, args)
-
-        return isThenable(result) ? recordTransient(result, guard) : result
-      }
-    },
-  })
-
-// The methods of a drizzle prepared query that send it.
-const sendingMethods = new Set<PropertyKey>(['execute', 'all', 'values'])
-
-/**
- * A drizzle prepared query that refuses to send once the transaction has ended, and records a
- * contention failure on the guard.
- */
-const guardPrepared = (prepared: object, guard: Guard): object =>
-  new Proxy(prepared, {
     get: (target, prop, receiver) => {
-      const value: unknown = Reflect.get(target, prop, target)
+      if (prop !== 'query') return Reflect.get(target, prop, receiver)
 
-      if (typeof value !== 'function') return value
-
-      if (sendingMethods.has(prop))
-        return async (...args: unknown[]) => {
-          if (guard.ended) throw transactionEnded()
-
-          return await recordTransient(Reflect.apply(value, target, args), guard)
-        }
-
-      // `setToken` returns the query itself, which drizzle then sends.
       return (...args: unknown[]) => {
-        const result: unknown = Reflect.apply(value, target, args)
+        if (state.ended) return closingAnswer(state, args[0])
 
-        return result === target ? receiver : result
+        const result: unknown = Reflect.apply(query, target, args)
+
+        return isThenable(result) ? recordTransient(result, state) : result
       }
     },
   })
 
-/**
- * A drizzle session whose client and prepared queries are guarded. Its methods run with the proxy
- * as `this`, so `this.client` and `this.prepareQuery` inside them are the guarded ones.
- */
-const guardSession = (session: object, guard: Guard): object => {
-  const client: unknown = Reflect.get(session, 'client')
-  const guardedClient = isObject(client) ? guardClient(client, guard) : client
+type ExecuteHandle = { execute: (query: SQL) => PromiseLike<unknown> }
 
-  return new Proxy(session, {
-    get: (target, prop, receiver) => {
-      if (prop === 'client') return guardedClient
-
-      const value: unknown = Reflect.get(target, prop, receiver)
-
-      if (prop !== 'prepareQuery' || typeof value !== 'function') return value
-
-      return (...args: unknown[]) => {
-        const prepared: unknown = Reflect.apply(value, receiver, args)
-
-        return isObject(prepared) ? guardPrepared(prepared, guard) : prepared
-      }
-    },
-  })
+/** How withTransaction reaches the connection its transaction runs on. */
+type Connection = {
+  /** Sends one of withTransaction's own statements, past the session's refusal. */
+  send: (text: string) => Promise<unknown>
+  /**
+   * Ends the block with withTransaction's own COMMIT or ROLLBACK, leaving drizzle's to be answered
+   * without the connection. Does nothing on a session with no client to wrap, where drizzle's own
+   * statement ends the block.
+   */
+  end: (statement: 'commit' | 'rollback') => Promise<unknown>
+  /** Stops taking the client's errors. */
+  giveBack: () => void
 }
 
-/** `holder` answering `session` with `session`, for a drizzle object that captured its own. */
-const withSession = (holder: object, session: object): object =>
-  new Proxy(holder, {
-    get: (target, prop, receiver) =>
-      prop === 'session' ? session : Reflect.get(target, prop, receiver),
-  })
+/**
+ * Takes the 'error' events `emitter` emits until the returned function runs. pg emits a closed
+ * connection on the client as well as failing its statements, pg-pool stops listening for it while
+ * the client is checked out, and an emitter with no 'error' listener throws, ending the process.
+ * The failure reaches withTransaction through the pending statement or the savepoint check.
+ */
+const takeErrors = (emitter: object): (() => void) => {
+  const on: unknown = Reflect.get(emitter, 'on')
+  const off: unknown = Reflect.get(emitter, 'removeListener')
+  const ignore = () => {}
+
+  if (!isCallable(on) || !isCallable(off)) return () => {}
+
+  Reflect.apply(on, emitter, ['error', ignore])
+
+  return () => {
+    Reflect.apply(off, emitter, ['error', ignore])
+  }
+}
 
 /**
- * The transaction handle `work` reaches through the session registry. Drizzle query builders, the
- * relational `query` builders and `execute` read the session off the handle when they are built,
- * and the session hands its client to each prepared query, so the guard sits on every one of
- * those. A handle with no drizzle session is returned as it is.
+ * Takes the errors of every client the pool under `root` hands out until the returned function
+ * runs, so drizzle's BEGIN, sent before withTransaction holds the client, is covered too. pg-pool
+ * emits 'acquire' as it hands a client out, before it stops listening for the client's errors. A
+ * client another caller checks out meanwhile is covered too, until the function runs.
  */
-const guardTransaction = <Tx extends object>(tx: Tx, guard: Guard): Tx => {
+const takeCheckoutErrors = (root: object): (() => void) => {
+  const pool: unknown = Reflect.get(root, '$client')
+  const on: unknown = isObject(pool) ? Reflect.get(pool, 'on') : undefined
+  const off: unknown = isObject(pool) ? Reflect.get(pool, 'removeListener') : undefined
+  const taken: (() => void)[] = []
+  const acquired = (client: unknown) => {
+    if (isObject(client)) taken.push(takeErrors(client))
+  }
+
+  if (!isObject(pool) || !isCallable(on) || !isCallable(off)) return () => {}
+
+  Reflect.apply(on, pool, ['acquire', acquired])
+
+  return () => {
+    Reflect.apply(off, pool, ['acquire', acquired])
+    taken.splice(0).forEach((stop) => stop())
+  }
+}
+
+const rootSession = () =>
+  new Error(
+    'withTransaction: drizzle runs this transaction on its root session, as the adapter’s client is no pool it recognises, so the transaction has no connection of its own. Give the adapter a pg Pool; a bundled @vercel/postgres renames VercelPool, so load it unbundled (Next: serverExternalPackages)',
+  )
+
+/**
+ * Wraps the client of `tx`'s session in `sessionClient` for the session's whole life, so a handle
+ * `work` kept is refused once the transaction has closed, and returns withTransaction's own way to
+ * the connection. Drizzle's queries, prepared and relational ones included, read the session's
+ * client as they are prepared, and Payload's writes go through the same session. Throws, before
+ * anything is sent, for drizzle's root session, which it uses when the adapter's client is no pool
+ * it recognises: every query of the site shares that session's client.
+ */
+const takeConnection = (tx: ExecuteHandle, root: object, state: Attempt): Connection => {
   const session: unknown = Reflect.get(tx, 'session')
+  const client: unknown = isRecord(session) ? session.client : undefined
+  const query: unknown = isObject(client) ? Reflect.get(client, 'query') : undefined
 
-  if (!isObject(session)) return tx
+  if (session !== undefined && Reflect.get(root, 'session') === session) throw rootSession()
 
-  const guardedSession = guardSession(session, guard)
-  const internals: unknown = Reflect.get(tx, '_')
-  const guardedInternals = isRecord(internals)
-    ? { ...internals, session: guardedSession }
-    : internals
-  const query: unknown = Reflect.get(tx, 'query')
-  const builders = new Map<PropertyKey, unknown>()
+  if (!isRecord(session) || !isObject(client) || !isCallable(query))
+    return {
+      send: async (text) => await tx.execute(sql.raw(text)),
+      end: async () => null,
+      giveBack: () => {},
+    }
 
-  const guardedQuery = isObject(query)
-    ? new Proxy(query, {
-        get: (target, prop, receiver) => {
-          const builder: unknown = Reflect.get(target, prop, receiver)
+  const send = async (text: string): Promise<unknown> => await Reflect.apply(query, client, [text])
 
-          if (!isObject(builder)) return builder
+  session.client = sessionClient(client, query, state)
 
-          if (!builders.has(prop)) builders.set(prop, withSession(builder, guardedSession))
+  return {
+    send,
+    end: async (statement) => {
+      state.closing = statement
 
-          return builders.get(prop)
-        },
-      })
-    : query
-
-  return new Proxy(tx, {
-    get: (target, prop, receiver) => {
-      if (prop === 'session') return guardedSession
-      if (prop === '_') return guardedInternals
-      if (prop === 'query') return guardedQuery
-
-      return Reflect.get(target, prop, receiver)
+      return await send(statement.toUpperCase())
     },
-  })
+    giveBack: takeErrors(client),
+  }
+}
+
+/** Ends the block with withTransaction's own COMMIT, which Postgres can answer with ROLLBACK. */
+const commit = async (connection: Connection) => {
+  const result = await connection.end('commit')
+
+  if (isRecord(result) && result.command === 'ROLLBACK')
+    throw new Error('withTransaction: Postgres rolled the transaction back at COMMIT')
+}
+
+/** Ends the block with a ROLLBACK, which fails only on a connection that has closed with it. */
+const rollBack = async (connection: Connection) => {
+  try {
+    await connection.end('rollback')
+  } catch {
+    // The block closed with the connection.
+  }
 }
 
 /**
@@ -236,9 +273,9 @@ const guardTransaction = <Tx extends object>(tx: Tx, guard: Guard): Tx => {
  * back to the pool and autocommit. `toJSON` gives Payload's population loader the id to put in its
  * cache keys.
  */
-const ownedTransactionID = (payload: BasePayload, id: string, guard: Guard) => {
+const ownedTransactionID = (payload: BasePayload, id: string, state: Attempt) => {
   const current = async () => {
-    if (guard.ended || !payload.db.sessions?.[id]) throw transactionEnded()
+    if (state.ended || !payload.db.sessions?.[id]) throw transactionEnded()
 
     return id
   }
@@ -318,9 +355,9 @@ const transactionRequest = async (
   payload: BasePayload,
   id: string,
   base: Partial<PayloadRequest> | undefined,
-  guard: Guard,
+  state: Attempt,
 ): Promise<PayloadRequest> => {
-  const owned = ownedTransactionID(payload, id, guard)
+  const owned = ownedTransactionID(payload, id, state)
   const own: object = Object.create(null)
 
   Object.defineProperties(own, {
@@ -347,12 +384,13 @@ const transactionRequest = async (
  * Postgres settings for the length of one transaction, by parameter name: `{ lock_timeout: '10s',
  * idle_in_transaction_session_timeout: '60s' }`. Each is applied with `SET LOCAL`, so it ends with
  * the transaction and a pooled connection goes back without it. A list-valued parameter takes an
- * array, one element each: `{ search_path: ['app', 'public'] }`.
+ * array, one element each: `{ search_path: ['app', 'public'] }`. Each element is an exact,
+ * case-sensitive name, as if double-quoted: `['PUBLIC']` doesn't name the `public` schema.
  *
  * Refused when the adapter is built: a name that is no plain parameter name or custom
- * `prefix.name`, a name under `custard_kit` (`withTransaction`'s own), an empty array, a value
- * holding a NUL, and a comma-separated string for `search_path`, `temp_tablespaces`,
- * `session_preload_libraries` or `local_preload_libraries`, which would read as one element.
+ * `prefix.name`, an empty array, a value holding a NUL, and a comma-separated string for
+ * `search_path`, `temp_tablespaces`, `session_preload_libraries` or `local_preload_libraries`,
+ * which would read as one element.
  */
 export type TransactionSettings = Readonly<Record<string, string | readonly string[]>>
 
@@ -398,17 +436,15 @@ const quotedName = (name: string) =>
 const literal = (value: string) => `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`
 
 /**
- * One `SET LOCAL` per setting, an array as a list of literals. A SET takes no snapshot, so `work`
- * can still open with `SET TRANSACTION` after them. Throws on whatever `TransactionSettings`
- * refuses.
+ * One `SET LOCAL` per setting, an array as a list of literals. A SET takes no snapshot, so a
+ * transaction Payload began can still open with `SET TRANSACTION` after them. Throws on whatever
+ * `TransactionSettings` refuses.
  */
 const settingStatements = (settings: TransactionSettings): string[] =>
   Object.entries(settings).map(([name, value]) => {
     const values = typeof value === 'string' ? [value] : value
 
     if (!settingName.test(name)) throw new Error(`Not a Postgres setting name: ${name}`)
-    if (name.split('.')[0]?.toLowerCase() === 'custard_kit')
-      throw new Error(`Settings under custard_kit are withTransaction's own: ${name}`)
     if (values.length === 0) throw new Error(`${name} needs at least one value`)
     if (values.some((each) => each.includes('\0')))
       throw new Error(`The value of ${name} holds a NUL character`)
@@ -425,61 +461,99 @@ const settingStatements = (settings: TransactionSettings): string[] =>
 const asOneStatement = (statements: string[]): SQL | null =>
   statements.length === 0 ? null : sql.raw(statements.join('; '))
 
-// A transaction-local setting `withTransaction` sets to a random value as it opens, before
-// `work` runs. Any end of the block reverts it: a COMMIT, ROLLBACK or END that `work` sends
-// itself, chained or followed by a BEGIN, and so does a RESET ALL inside `work`. A rolled-back
-// savepoint keeps it. Reading it back at the close shows whether the transaction on the connection
-// is still the one `withTransaction` opened.
-const markerName = 'custard_kit.tx'
-const setMarker = (marker: string) => `SET LOCAL ${markerName} = '${marker}'`
-const readMarkerSql = sql.raw(`SELECT pg_catalog.current_setting('${markerName}', true) AS marker`)
+// A savepoint `withTransaction` sets as its transaction opens, under a random name `work` can't
+// know. It exists only in that transaction block: once `work` ends the block (a COMMIT, ROLLBACK,
+// END or PREPARE TRANSACTION, chained or followed by a BEGIN), it's gone, and releasing it or
+// rolling back to it fails. Work's own savepoints come after it, so releasing or rolling back to
+// them leaves it in place, and rolling back to it works in an aborted block too.
+const savepointName = () => `ck_${randomUUID().replaceAll('-', '')}`
 
-// Errors for work that ended its own transaction. Their `cause` may be a contention failure, and
-// work that may have committed never reruns.
-const endedByWork = new WeakSet<object>()
+// When the transaction the connection is in started. A block `work` opens (chained, or after a
+// COMMIT or ROLLBACK of its own) starts later, which tells it apart even under a savepoint of the
+// same name. Read as text, exact to the microsecond whatever type parsers the driver was given.
+const startedSql =
+  'SELECT extract(epoch FROM pg_catalog.transaction_timestamp())::pg_catalog.text AS started'
+
+/** The start `startedSql` read, from the last result of the statements sent with it, or null. */
+const startedAt = (result: unknown): string | null => {
+  const last: unknown = Array.isArray(result) ? result.at(-1) : result
+  const rows: unknown = isRecord(last) ? last.rows : undefined
+  const row: unknown = Array.isArray(rows) ? rows[0] : undefined
+  const started: unknown = isRecord(row) ? row.started : undefined
+
+  return typeof started === 'string' ? started : null
+}
+
+// Errors withTransaction never reruns on: their `cause` may be a contention failure, but work
+// may have committed.
+const neverRerun = new WeakSet<object>()
 
 const workEndedTransaction = (cause?: unknown) => {
   const error = new Error(
-    'withTransaction: work ended its transaction with a COMMIT, ROLLBACK, END or RESET ALL of its own, so what it wrote before or after may be committed',
+    'withTransaction: work ended its transaction with a COMMIT, ROLLBACK, END or PREPARE TRANSACTION of its own, so what it wrote before or after may be committed',
     cause === undefined ? undefined : { cause },
   )
 
-  endedByWork.add(error)
+  neverRerun.add(error)
+
+  return error
+}
+
+const unreadableStart = () =>
+  new Error('withTransaction: the transaction opened, but when it started could not be read')
+
+const lateStatementRefused = () =>
+  new Error(
+    'withTransaction: the transaction refused a statement sent after work returned, so it rolled back rather than commit part of the work',
+  )
+
+const connectionClosed = (cause: unknown) => {
+  const error = new Error(
+    'withTransaction: the database connection closed before the transaction ended, so the transaction rolled back',
+    { cause },
+  )
+
+  neverRerun.add(error)
 
   return error
 }
 
 const isRetryable = (error: unknown): boolean =>
-  isTransient(error) && !(isObject(error) && endedByWork.has(error))
-
-type ExecuteHandle = { execute: (query: SQL) => PromiseLike<unknown> }
-
-/** Whether the connection still holds `marker`. Fails on an aborted transaction. */
-const holdsMarker = async (tx: ExecuteHandle, marker: string): Promise<boolean> => {
-  const [row] = resultRows(await tx.execute(readMarkerSql))
-
-  return isRecord(row) && row.marker === marker
-}
+  isTransient(error) && !(isObject(error) && neverRerun.has(error))
 
 /**
- * Whether the block holding `marker` has ended. When the read fails, the connection is in an
- * aborted block: the one `withTransaction` opened, unless `work` sent a statement that ends or
- * begins a block, after which it counts as ended.
+ * Whether `error` leaves the connection closed: Postgres ended the session (a FATAL or PANIC
+ * answer, a connection exception, an operator intervention such as `pg_terminate_backend`), or
+ * the client failed with no answer from Postgres at all.
  */
-const markerLost = async (tx: ExecuteHandle, marker: string, guard: Guard): Promise<boolean> => {
-  try {
-    return !(await holdsMarker(tx, marker))
-  } catch {
-    return guard.mayHaveEnded === true
+const closesConnection = (error: unknown): boolean => {
+  const seen = new Set<unknown>()
+
+  for (let current = error; isRecord(current) && !seen.has(current); current = current.cause) {
+    const { code, severity } = current
+
+    if (typeof code === 'string')
+      return (
+        code.startsWith('08') ||
+        code.startsWith('57P0') ||
+        severity === 'FATAL' ||
+        severity === 'PANIC'
+      )
+
+    seen.add(current)
   }
+
+  return true
 }
 
 /**
  * The site's Postgres adapter, applying `settings` with `SET LOCAL` as the first statement of every
- * transaction on it, which takes no snapshot, so the transaction can still open with
- * `SET TRANSACTION`: Payload's own (`beginTransaction`, which every Local API write opens), and every
- * `withTransaction` (so `withAdvisoryLock`, `createSyncLock` and `deleteManyWithVersions` too).
- * The values live here once for both. A `withTransaction` that joins a caller's transaction
+ * transaction on it: Payload's own (`beginTransaction`, which every Local API write opens), and
+ * every `withTransaction` (so `withAdvisoryLock`, `createSyncLock` and `deleteManyWithVersions`
+ * too). A SET takes no snapshot, so a transaction Payload began can still open with
+ * `SET TRANSACTION` after them. `work` in a `withTransaction` of its own runs inside a savepoint,
+ * where Postgres refuses a change of isolation level and `[NOT] DEFERRABLE`, so its isolation
+ * level comes from the adapter's `transactionOptions`. The values live here once for both. A `withTransaction` that joins a caller's transaction
  * applies nothing: the transaction's owner applied them when it began.
  *
  * ```ts
@@ -585,22 +659,30 @@ const attempt = async <Result>(
 
   const { drizzle, sessions } = adapter
   const settings = settingStatements(storedSettings(payload.db))
-  const marker = randomUUID()
-  const guard: Guard = { ended: false }
+  const savepoint = savepointName()
+  const state: Attempt = { ended: false }
+  let decided = false
+  let giveBack = () => {}
+  const stopTakingCheckoutErrors = takeCheckoutErrors(drizzle)
 
   try {
-    // drizzle's own transaction rather than Payload's beginTransaction: Payload's
-    // commitTransaction swallows a failed COMMIT, and drizzle rejects with it.
+    // drizzle's own transaction, whose session withTransaction wraps, rather than Payload's
+    // beginTransaction, whose commitTransaction swallows a failed COMMIT.
     return await drizzle.transaction(async (tx) => {
       const id = randomUUID()
+      const connection = takeConnection(tx, drizzle, state)
       let closed = false
+      let opened: string | null = null
+
+      giveBack = connection.giveBack
+      stopTakingCheckoutErrors()
 
       // Payload's commitTransaction and rollbackTransaction remove the registry entry, then call
       // these. The entry goes back while `work` runs, ended, so a lookup of the id refuses rather
       // than falling back to the pool, and the transaction stays with withTransaction, which ends
       // it when `work` settles.
       const refuse = () => {
-        guard.ended = true
+        state.ended = true
         refuseSession(entry)
 
         if (!closed) sessions[id] = entry
@@ -608,81 +690,115 @@ const attempt = async <Result>(
         return Promise.reject(new Error('withTransaction owns this transaction and ends it itself'))
       }
 
-      const entry = { db: guardTransaction(tx, guard), resolve: refuse, reject: refuse }
+      const entry = { db: tx, resolve: refuse, reject: refuse }
 
-      sessions[id] = entry
+      /** The error for an attempt that may have committed, which is never rerun. */
+      const ended = (error: unknown) => {
+        decided = true
 
-      /** The work-ended error when the block has ended, else `otherwise`. */
-      const endedOr = async (otherwise: unknown, cause?: unknown): Promise<unknown> => {
-        if (!(await markerLost(tx, marker, guard))) return otherwise
+        return error
+      }
 
-        guard.blockEnded = true
+      /**
+       * `otherwise` while the block is still the one this attempt opened, else the error saying
+       * why it isn't. Rolling back to the savepoint and reading when the transaction started
+       * answers it, and leaves a block that is still this one ready to roll back.
+       */
+      const failure = async (otherwise: unknown, cause?: unknown): Promise<unknown> => {
+        let checked: unknown
 
-        return workEndedTransaction(cause)
+        try {
+          checked = await connection.send(`ROLLBACK TO SAVEPOINT ${savepoint}; ${startedSql}`)
+        } catch (error) {
+          return ended(
+            closesConnection(error)
+              ? connectionClosed(cause ?? otherwise)
+              : workEndedTransaction(cause),
+          )
+        }
+
+        return startedAt(checked) === opened ? otherwise : ended(workEndedTransaction(cause))
       }
 
       try {
-        await tx.execute(sql.raw([setMarker(marker), ...settings].join('; ')))
+        opened = startedAt(
+          await connection.send([...settings, `SAVEPOINT ${savepoint}`, startedSql].join('; ')),
+        )
+
+        if (opened === null) throw unreadableStart()
+
+        sessions[id] = entry
 
         let result: Result
 
         try {
-          result = await work(await transactionRequest(payload, id, base, guard))
+          result = await work(await transactionRequest(payload, id, base, state))
         } catch (error) {
-          guard.ended = true
+          state.ended = true
 
-          throw await endedOr(error, error)
+          throw await failure(error, error)
         }
 
-        const endedEarly = guard.ended || sessions[id] !== entry
+        const endedEarly = state.ended || sessions[id] !== entry
 
-        guard.ended = true
+        // From here the session refuses every statement, so none lands between the release and
+        // the COMMIT.
+        state.ended = true
 
-        if (endedEarly) throw await endedOr(transactionEnded())
+        if (endedEarly) throw await failure(transactionEnded())
 
-        // A statement that failed, even one `work` caught, aborts the transaction, and Postgres
-        // answers the COMMIT that follows with ROLLBACK, which drizzle reports as success. Any
-        // statement on an aborted transaction fails (25P02), so this read rolls it back and
-        // throws. It goes on the unguarded handle after the guard closed: the connection answers
-        // in the order statements were sent, so every statement `work` sent comes back before it,
-        // and the guard refuses any `work` sends after.
-        let holds: boolean
+        // A statement that failed, even one `work` caught, aborts the savepoint's subtransaction,
+        // and Postgres answers the COMMIT that follows with ROLLBACK, which drizzle reports as
+        // success. Releasing an aborted subtransaction fails (25P02), as does releasing a
+        // savepoint whose block `work` ended. The connection answers in the order statements were
+        // sent, so every statement `work` sent before it returned comes back first.
+        let released: unknown
 
         try {
-          holds = await holdsMarker(tx, marker)
+          released = await connection.send(`RELEASE SAVEPOINT ${savepoint}; ${startedSql}`)
         } catch (error) {
-          if (!guard.mayHaveEnded) throw error
-
-          guard.blockEnded = true
-
-          throw workEndedTransaction(error)
+          throw await failure(error, error)
         }
 
-        if (!holds) {
-          guard.blockEnded = true
+        if (startedAt(released) !== opened) throw ended(workEndedTransaction())
 
-          throw workEndedTransaction()
+        // A statement the session refused would have run before the COMMIT.
+        if (state.refused) throw lateStatementRefused()
+
+        try {
+          await commit(connection)
+        } catch (error) {
+          // A failed COMMIT ends the block, and drizzle answers it with a ROLLBACK of its own.
+          state.closing = 'rollback'
+
+          throw error
         }
 
         return result
+      } catch (error) {
+        if (state.closing === undefined) await rollBack(connection)
+
+        throw error
       } finally {
-        guard.ended = true
+        state.ended = true
         closed = true
         delete sessions[id]
+        endTransactionID(id)
       }
     }, transactionConfig(payload.db.transactionOptions))
   } catch (error) {
-    // Work that ended the block itself may have committed, so whatever fails after that is never
-    // rerun.
-    if (guard.blockEnded) {
-      if (isObject(error)) endedByWork.add(error)
+    if (decided) {
+      if (isObject(error)) neverRerun.add(error)
 
       throw error
     }
 
     // A contention failure `work` caught leaves the transaction aborted, so the attempt fails
     // later with 25P02 or another error; the contention failure is the one to rerun on.
-    throw retryTransient ? (guard.transient ?? error) : error
+    throw retryTransient ? (state.transient ?? error) : error
+  } finally {
+    stopTakingCheckoutErrors()
+    giveBack()
   }
 }
 
@@ -741,24 +857,50 @@ export type TransactionOptions = {
  *   statement still running when `work` returned;
  * - Payload's `commitTransaction` or `rollbackTransaction` was called on its id before `work`
  *   returned;
- * - the COMMIT itself fails.
+ * - the COMMIT itself fails;
+ * - the connection closed under the transaction (`pg_terminate_backend`, an
+ *   `idle_in_transaction_session_timeout`, a dropped network). That never reruns: whether `work`
+ *   had ended the block itself can't be read on a closed connection.
  *
- * A COMMIT, ROLLBACK or END that `work` sends itself, chained or followed by a BEGIN, ends the
- * transaction under it: what was committed by it, or autocommitted on the bare connection after
- * it, stays. Then it throws, with `work`'s own error as the `cause` when there is one, and never
- * reruns. A RESET ALL inside `work` reverts the transaction-local setting this check reads
- * (`custard_kit.tx`), so it throws the same way.
+ * A transaction of its own opens with a savepoint under a random name, which only that transaction
+ * block holds, and reads when the transaction started. Releasing the savepoint at the close, or
+ * rolling back to it after a failure, and reading the start again, is what tells the block is
+ * still this one: a COMMIT, ROLLBACK, END or PREPARE TRANSACTION that `work` sends itself,
+ * chained or followed by a BEGIN, ends the block, and a block `work` opens starts later, even
+ * with the savepoint set again under its name. Then it throws, with `work`'s own error as the
+ * `cause` when there is one, and never reruns, whatever failed after it: what was committed by it,
+ * or autocommitted on the bare connection after it, stays. The check reads no SQL `work` sends,
+ * so it holds however the statement reached the connection. `work`'s own savepoints, released or
+ * rolled back to, leave it in place. A BEGIN or START TRANSACTION inside the block, which
+ * Postgres only warns about, and a RESET ALL leave the block as it was.
+ *
+ * When `req` holds a caller's transaction, `work` runs in that one with no savepoint of its own: a
+ * COMMIT or ROLLBACK it sends there is the caller's owner's to detect. A `withTransaction` owner
+ * does, as its own close reads its savepoint; a transaction Payload began (a REST request's) does
+ * not.
+ *
+ * Everything `work` does runs inside that savepoint's subtransaction: the first write takes a
+ * subtransaction id as well as the transaction's. Postgres refuses `SET TRANSACTION` there for a
+ * change of isolation level and for `[NOT] DEFERRABLE` (25001), so the isolation level comes from
+ * the adapter's `transactionOptions`.
  *
  * A transaction of its own begins with the adapter's `transactionOptions` (isolation level,
- * access mode), as Payload's own do, then with one `SET LOCAL` statement for that setting and the
- * settings the adapter was given through `withTransactionSettings`, if any. A SET takes no
- * snapshot, so `work` can still open with `SET TRANSACTION`.
+ * access mode), as Payload's own do, then with one statement setting the savepoint after the
+ * settings the adapter was given through `withTransactionSettings`, if any, as `SET LOCAL`s.
  *
  * Once `work` has returned or thrown, the transaction takes nothing more from it: every await of
- * the request's `transactionID` throws, and so does every statement sent on a handle taken from
- * it (`transactionDb`, the adapter's session, a query builder built earlier), with a 503
- * `APIError`. A write still holding the request or the handle (a floating promise, deferred work)
- * fails instead of autocommitting on the pool or running on the released connection.
+ * the request's `transactionID`, and every statement on a handle taken from the transaction
+ * (`transactionDb`'s result, the adapter's session, a query builder, a prepared query), throws a
+ * 503 `APIError`. Drizzle reports a refused statement as the `cause` of its own query error. So a
+ * late statement never autocommits on the pool, never runs inside the transaction of the next
+ * request handed the same connection, and never lands between the close and the COMMIT. This
+ * refusal only catches mistakes, and decides nothing about reruns: code that digs the driver's
+ * own client out of the connection or the pool gets past it, and a literal `commit` or `rollback`
+ * that `work` sends after returning can take the answer to drizzle's own closing statement, so a
+ * committed transaction is reported as failed.
+ *
+ * While it holds the connection, it takes the 'error' events the driver's client emits, so a
+ * connection that closes fails the transaction instead of the process.
  */
 export const withTransaction = async <Result>(
   payload: BasePayload,

@@ -117,22 +117,41 @@ count), and the only folder needing the `@payloadcms/drizzle` + `drizzle-orm` pe
   the view keeps its top-level properties to itself, while the objects under them, such as `user`,
   `context` and `query`, stay the caller's), or in the caller's transaction when `req` holds one.
   A transaction of its own opens with the adapter's `transactionOptions` (isolation level), as
-  Payload's own do. Throws instead of reporting success when a statement inside `work` failed and
-  was caught (Postgres rolls that back at COMMIT without an error), including one `work` left
-  running when it returned, and when `work` sent a COMMIT, ROLLBACK or END of its own, chained or
-  followed by a BEGIN, or a RESET ALL (what that committed stays, and it never reruns). Once
-  `work` settles the transaction takes nothing more from it: every await of the request's
-  transaction and every statement on a handle taken from it (`transactionDb`, the adapter's
-  session, a query builder) throws a 503, so a late write never autocommits on the pool or runs on
-  the released connection. `retryTransient` reruns database-only `work` on a refused lock wait
-  (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s, also when `work`
-  caught it. `hasDrizzleTransactions(payload)` says whether the adapter can run it.
+  Payload's own do, then sets a savepoint under a random name and reads when the transaction
+  started. Throws instead of reporting success when a statement inside `work` failed and was
+  caught (Postgres rolls that back at COMMIT without an error), including one `work` left running
+  when it returned. Only the block that opened the savepoint holds it, and a block `work` opens
+  starts later, so releasing the savepoint at the close, or rolling back to it after a failure,
+  and reading the start again tells whether `work` ended the block with a COMMIT, ROLLBACK, END or
+  PREPARE TRANSACTION of its own, chained or followed by a BEGIN: then it throws, what that
+  committed stays, and it never reruns. The check reads no SQL, so it holds however the statement
+  reached the connection, and `work`'s own savepoints, a stray BEGIN (a Postgres warning) and a
+  RESET ALL leave the block as it was. When the connection closes under the transaction, it
+  throws and never reruns, as whether `work` ended the block can't be read. `work` that joins a
+  caller's transaction gets no savepoint of its own: a COMMIT it sends there is caught by a
+  `withTransaction` owner's close, and goes unnoticed in a transaction Payload began. `work` runs
+  inside the savepoint's subtransaction: its first write takes a subtransaction id as well as the
+  transaction's, and Postgres refuses `SET TRANSACTION` there for a change of isolation level and
+  for `[NOT] DEFERRABLE` (25001), so the isolation level comes from `transactionOptions`. Once
+  `work` settles, the transaction takes nothing more from it: every await of the request's
+  transaction and every statement on a handle taken from it (`transactionDb`'s result, the
+  adapter's session, a query builder, a prepared query) throws a 503 (as the `cause` of drizzle's
+  query error), so a late statement never autocommits on the pool, runs inside the next request's
+  transaction on the same connection, or lands between the close and the COMMIT. That refusal only
+  catches mistakes and decides nothing about reruns: code that digs the driver's client out of the
+  connection or the pool gets past it, and a literal `commit` or `rollback` that `work` sends after
+  returning can take drizzle's closing answer, so a committed transaction is reported as failed.
+  While it holds the connection, `withTransaction` takes the client's `'error'` events, so a
+  closed connection fails the transaction instead of the process. `retryTransient` reruns database-only `work` on a refused
+  lock wait (55P03), a deadlock (40P01) or a serialisation failure (40001) for up to 30s, also when
+  `work` caught it. `hasDrizzleTransactions(payload)` says whether the adapter can run it.
   `withTransactionSettings(adapter, { lock_timeout: '10s' })` wraps the site's database adapter so
-  every transaction begins with those settings (`SET LOCAL`, so `work` can still open with
-  `SET TRANSACTION`): Payload's own `beginTransaction` and every `withTransaction`, and so the
-  advisory locks, the sync lock and `deleteManyWithVersions`. A list-valued parameter takes an
-  array (`{ search_path: ['app', 'public'] }`); a comma-separated string for one is refused, as
-  are names under `custard_kit`. A joined caller's transaction is left as its owner set it.
+  every transaction begins with those settings as `SET LOCAL`s: Payload's own `beginTransaction`
+  (whose transaction can still open with `SET TRANSACTION`) and every `withTransaction`, and so
+  the advisory locks, the sync lock and `deleteManyWithVersions`. A list-valued parameter takes
+  an array (`{ search_path: ['app', 'public'] }`) of exact, case-sensitive names (`['PUBLIC']`
+  doesn't name the `public` schema); a comma-separated string for one is refused. A joined
+  caller's transaction is left as its owner set it.
   Wrapping twice applies both sets (the outer wins a shared name), and another wrapper may spread
   the adapter instance. A `lock_timeout` is what gives `retryTransient` a 55P03 to rerun
 - `transaction-db` — the drizzle handle bound to an open transaction, so raw SQL commits with the

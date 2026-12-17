@@ -3,7 +3,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { createSyncLock } from './sync-lock.js'
 import { testConfig } from '@quitecustard/payload/database.fixture.js'
 import { isRecord } from '@quitecustard/core/utils/is-record'
-import { fakeDrizzle, payloadFixture } from '@quitecustard/payload/payload.fixture.js'
+import {
+  answerSavepoint,
+  fakeDrizzle,
+  payloadFixture,
+} from '@quitecustard/payload/payload.fixture.js'
 
 let config: SanitizedConfig
 
@@ -60,7 +64,7 @@ describe('acquire', () => {
   })
 
   // The fallback path issues the advisory lock, then retries the same UPDATE, before falling back
-  // to the read-then-write seed. fakeDrizzle answers withTransaction's own marker statements.
+  // to the read-then-write seed. fakeDrizzle answers withTransaction's own savepoint statements.
   const fallback = (retry: unknown) => [notClaimed, { rows: [] }, retry]
 
   it('reports who holds a lock it could not claim', async () => {
@@ -119,15 +123,16 @@ describe('acquire', () => {
   // Postgres answers COMMIT on an aborted transaction with ROLLBACK and no error, so a claim whose
   // transaction aborted must not report success.
   it('throws when its transaction aborted before the commit', async () => {
-    // The outer UPDATE, then withTransaction's marker, the advisory lock and the retried UPDATE.
-    const fake = fakeDrizzle([notClaimed, { rows: [] }, { rows: [] }, claimed])
+    // The outer UPDATE, then the advisory lock and the retried UPDATE.
+    const fake = fakeDrizzle([notClaimed, { rows: [] }, claimed])
     const aborted = Object.assign(new Error('current transaction is aborted'), { code: '25P02' })
+    const answered = answerSavepoint(fake.drizzle.execute)
 
-    // Postgres reports the abort at the next statement, withTransaction's closing read.
+    // Postgres reports the abort at the next statement, withTransaction's closing release.
     const execute = (query: unknown) =>
-      isRecord(query) && JSON.stringify(query.queryChunks).includes('current_setting')
+      isRecord(query) && JSON.stringify(query.queryChunks).includes('RELEASE SAVEPOINT')
         ? Promise.reject(aborted)
-        : fake.drizzle.execute(query)
+        : answered(query)
 
     const payload = payloadFixture({
       config,

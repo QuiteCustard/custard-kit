@@ -1,5 +1,6 @@
 import type { BasePayload, PayloadRequest } from 'payload'
 import type { BasePostgresAdapter } from '@payloadcms/drizzle/postgres'
+import { isEndedTransactionID, transactionEnded } from '../internal/open-session.js'
 
 // Every Payload Postgres adapter augments core's `DatabaseAdapter` with `drizzle` and `sessions`,
 // and the augmentation only loads if the adapter is imported. This package must not depend on one,
@@ -32,6 +33,9 @@ export const requestTransactionID = async (
  * local-API writes on the same `transactionID`. Without one, the pooled root handle - a statement
  * there runs in autocommit.
  *
+ * Throws a 503 `APIError` for the id of a transaction `withTransaction` has closed (the last 10,000
+ * of them), which would otherwise fall back to the pool.
+ *
  * Payload core erases `sessions[id].db` to `unknown` (it doesn't know the ORM); the adapter's own
  * declaration is the real type, so the assertion is to that rather than a hand-rolled shape.
  */
@@ -39,6 +43,8 @@ export const transactionDb = (
   payload: BasePayload,
   transactionID?: number | string | null,
 ): SessionDb | BasePayload['db']['drizzle'] => {
+  if (isEndedTransactionID(transactionID)) throw transactionEnded()
+
   const session = isTransactionID(transactionID) ? payload.db.sessions?.[transactionID] : undefined
 
   return session ? (session.db as SessionDb) : payload.db.drizzle
