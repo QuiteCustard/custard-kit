@@ -198,7 +198,7 @@ export const scanImage = async <T>({
     const reason =
       typeof parsed.error === 'string' && parsed.error
         ? parsed.error
-        : `This image does not appear to be ${subject}.`
+        : `This image doesn't appear to be ${subject}.`
 
     throw new ImageRejectedError(reason)
   }

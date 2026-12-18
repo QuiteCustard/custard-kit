@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { validateTwitchChannel } from './channel.js'
 
-const nameOnly = 'Enter only the channel name: 3-25 letters, numbers or underscores'
+const nameOnly = 'Enter only the channel name: 3-25 of the letters a-z, numbers or underscores'
 
 describe('validateTwitchChannel', () => {
   it('accepts a bare login', () => {
@@ -28,11 +28,21 @@ describe('validateTwitchChannel', () => {
     expect(validateTwitchChannel('a b')).toBe(nameOnly)
     expect(validateTwitchChannel('a.b')).toBe(nameOnly)
     expect(validateTwitchChannel('@abc')).toBe(nameOnly)
+    expect(validateTwitchChannel('café')).toBe(nameOnly)
   })
 
   it('asks for a value when there is none', () => {
     expect(validateTwitchChannel('')).toBe('Enter a Twitch channel name')
     expect(validateTwitchChannel(null)).toBe('Enter a Twitch channel name')
     expect(validateTwitchChannel(undefined)).toBe('Enter a Twitch channel name')
+    expect(validateTwitchChannel('   ')).toBe('Enter a Twitch channel name')
+    expect(validateTwitchChannel('\t\n')).toBe('Enter a Twitch channel name')
+  })
+
+  // The field stores the value as typed, and the name goes into a Helix query and a player URL
+  // as it is, so a space around it would look up a channel that doesn't exist.
+  it('refuses a name with spaces around it', () => {
+    expect(validateTwitchChannel(' abc')).toBe(nameOnly)
+    expect(validateTwitchChannel('abc ')).toBe(nameOnly)
   })
 })

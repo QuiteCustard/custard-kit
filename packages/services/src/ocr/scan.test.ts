@@ -214,14 +214,16 @@ describe('scanImage', () => {
   // The reason is shown to whoever uploaded the image, so a non-string must not reach them as
   // "[object Object]" - the envelope is read field by field rather than assumed.
   it('falls back to a stated reason when the model’s is unusable', async () => {
+    const fallback = "This image doesn't appear to be a printed shop receipt."
+
     create.mockResolvedValue(reply('{"valid":false,"error":{"why":"nope"}}'))
-    await expect(scan()).rejects.toThrow(/does not appear to be a printed shop receipt/)
+    await expect(scan()).rejects.toMatchObject({ message: fallback })
 
     create.mockResolvedValue(reply('{"valid":false}'))
-    await expect(scan()).rejects.toThrow(/does not appear to be a printed shop receipt/)
+    await expect(scan()).rejects.toMatchObject({ message: fallback })
 
     create.mockResolvedValue(reply('{"valid":false,"error":""}'))
-    await expect(scan()).rejects.toThrow(/does not appear to be a printed shop receipt/)
+    await expect(scan()).rejects.toMatchObject({ message: fallback })
   })
 
   // Only a literal `false` rejects; a truthy-looking string must not be read as a rejection.

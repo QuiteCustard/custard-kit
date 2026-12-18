@@ -7,7 +7,7 @@ const tournamentMessage =
   'Enter a start.gg tournament link, such as https://www.start.gg/tournament/spring-cup'
 const tooLongMessage = 'Enter a start.gg link of 500 characters or less'
 const slugMessage =
-  'Enter a start.gg link with only letters, numbers, hyphens and underscores in its path'
+  'Enter a start.gg link with only the letters a-z, numbers, hyphens and underscores in its path'
 
 describe('validateStartggUrl', () => {
   it('parses an event URL into its two slugs', () => {
@@ -48,6 +48,15 @@ describe('validateStartggUrl', () => {
     expect(validateStartggUrl('https://start.gg/tournament/a b/event/singles')).toBe(slugMessage)
   })
 
+  // The message names the letters a-z: an accented letter is outside [\w-], a capital is not.
+  it('refuses an accented letter and accepts a capital, as the message says', () => {
+    expect(validateStartggUrl('https://start.gg/tournament/café/event/singles')).toBe(slugMessage)
+    expect(validateStartggUrl('https://start.gg/tournament/Spring-Cup/event/Singles')).toEqual({
+      tournamentSlug: 'Spring-Cup',
+      eventSlug: 'tournament/Spring-Cup/event/Singles',
+    })
+  })
+
   it('applies a caller’s blocklist with a caller’s message', () => {
     const options = {
       blockedEventSlugs: new Set(['tournament/abc/event/singles']),
@@ -68,7 +77,7 @@ describe('validateStartggUrl', () => {
     const options = { blockedEventSlugs: new Set(['tournament/abc/event/singles']) }
 
     expect(validateStartggUrl('https://start.gg/tournament/abc/event/singles', options)).toBe(
-      "This tournament can't be synced",
+      "This event can't be synced",
     )
   })
 
@@ -127,6 +136,7 @@ describe('validateStartggTournamentUrl', () => {
   // The slug is interpolated into an API query, so anything outside [\w-] is refused.
   it('refuses a slug with characters outside the allowlist', () => {
     expect(validateStartggTournamentUrl('https://start.gg/tournament/a b')).toBe(slugMessage)
+    expect(validateStartggTournamentUrl('https://start.gg/tournament/café')).toBe(slugMessage)
   })
 })
 

@@ -25,7 +25,7 @@ export const heroField = ({
   fields: [
     {
       name: 'type',
-      label: 'Media Type',
+      label: 'Media type',
       type: 'select',
       options: [
         { label: 'Image', value: 'image' },
@@ -49,7 +49,7 @@ export const heroField = ({
     },
     {
       name: 'poster',
-      label: 'Video Poster Image',
+      label: 'Video poster image',
       type: 'upload',
       relationTo: imageCollection,
       admin: {

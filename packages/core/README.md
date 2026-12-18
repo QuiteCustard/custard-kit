@@ -34,8 +34,8 @@ Every module is a subpath export, so TypeScript needs `moduleResolution` set to 
 - `media/accent-colour` — pickAccentColour: the most saturated pixel near mid-lightness from raw
   RGB/RGBA bytes (the caller decodes), plus formatRgb / rgbToHex / parseRgb
 - `url/stream-target` — Twitch/YouTube URL parsing
-- `url/link-protocol` — validateLinkUrl / isHttpUrl / sanitiseHttpUrl: a protocol allowlist for an
-  author-editable href, so `javascript:` and `data:` can't reach an anchor
+- `url/link-protocol` — validateLinkUrl / trimLinkUrl / isHttpUrl / sanitiseHttpUrl: a protocol
+  allowlist for an author-editable href, so `javascript:` and `data:` can't reach an anchor
 - `styles/container.css` — the `.ck-container` full-bleed grid: children sit in a centred
   column capped at `--ck-container-width`, a child with `col-span-full` runs edge to edge.
   Plain CSS, shipped as-is, not a module

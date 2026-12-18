@@ -13,13 +13,44 @@ const staysOnSameOrigin = (value: string): boolean => {
   }
 }
 
-// http: and https: read as one "https://"; other protocols keep their own spelling ("mailto:").
-const linkMessage = (allowedProtocols: readonly string[]): string => {
+const offSiteMessage = 'Enter a path on this site, such as /about'
+
+// The characters the URL parser strips from both ends of an href: C0 controls and the space.
+const isStrippedEdge = (code: number): boolean => code <= 0x20
+
+/**
+ * `value` with the characters a browser strips from both ends of an href removed: C0 controls and
+ * spaces, but not a no-break space or other Unicode whitespace, which a browser keeps. This is the
+ * value `validateLinkUrl` judges, so store it in place of the raw input.
+ */
+export const trimLinkUrl = (value: string): string => {
+  let start = 0
+  let end = value.length
+
+  while (start < end && isStrippedEdge(value.charCodeAt(start))) start++
+  while (end > start && isStrippedEdge(value.charCodeAt(end - 1))) end--
+
+  return value.slice(start, end)
+}
+
+// `new URL().protocol` is lowercase and ends in a colon, so the allowlist is read the same way.
+const asProtocol = (protocol: string): string => {
+  const lower = protocol.toLowerCase()
+
+  return lower.endsWith(':') ? lower : `${lower}:`
+}
+
+// http: and https: are named by the one the allowlist takes, as "https://" when it takes both;
+// other protocols keep their own spelling ("mailto:").
+const linkMessage = (protocols: readonly string[]): string => {
   const starts = [
     ...new Set(
-      allowedProtocols.map((protocol) =>
-        protocol === 'http:' || protocol === 'https:' ? 'https://' : protocol,
-      ),
+      protocols.map((protocol) => {
+        if (protocol === 'https:') return 'https://'
+        if (protocol === 'http:') return protocols.includes('https:') ? 'https://' : 'http://'
+
+        return protocol
+      }),
     ),
   ]
   const choices = [...starts, 'a /path', 'a #anchor']
@@ -32,10 +63,15 @@ const linkMessage = (allowedProtocols: readonly string[]): string => {
 /**
  * Protocol allowlist for an author-editable URL that renders into an href: root-relative paths,
  * in-page anchors, and the given protocols (default http(s)/mailto:/tel: - never
- * javascript:/data:/vbscript: etc). Empty values pass; presence is each field's own concern.
+ * javascript:/data:/vbscript: etc). A protocol may be given with or without its colon, in any
+ * case. Empty values pass; presence is each field's own concern.
+ *
+ * The value is judged as a browser reads an href: with the C0 controls and spaces around it
+ * stripped (see `trimLinkUrl`), so ` /about` passes and a value of spaces alone counts as empty.
  *
  * The refusal names what the field takes, from `allowedProtocols`: by default "Enter a link
- * starting with https://, mailto:, tel:, a /path or a #anchor".
+ * starting with https://, mailto:, tel:, a /path or a #anchor". A root-relative value that leaves
+ * the site (`//host`, `/\host`) gets "Enter a path on this site, such as /about".
  *
  * ```ts
  * validate: (value) => (!value ? 'Enter a link' : validateLinkUrl(value))
@@ -45,15 +81,16 @@ export const validateLinkUrl = (
   value: string | null | undefined,
   allowedProtocols: readonly string[] = defaultAllowedProtocols,
 ): true | string => {
-  if (!value) return true
+  const trimmed = trimLinkUrl(value ?? '')
 
-  const message = linkMessage(allowedProtocols)
+  if (!trimmed || trimmed.startsWith('#')) return true
+  if (trimmed.startsWith('/')) return staysOnSameOrigin(trimmed) ? true : offSiteMessage
 
-  if (value.startsWith('/') || value.startsWith('#'))
-    return staysOnSameOrigin(value) ? true : message
+  const protocols = allowedProtocols.map(asProtocol)
+  const message = linkMessage(protocols)
 
   try {
-    return allowedProtocols.includes(new URL(value).protocol) ? true : message
+    return protocols.includes(new URL(trimmed).protocol) ? true : message
   } catch {
     return message
   }

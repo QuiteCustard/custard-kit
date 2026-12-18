@@ -25,7 +25,7 @@ export const defaultSpacingOptions: Option[] = [
  * four times (top/bottom margin, top/bottom padding).
  *
  * ```ts
- * spacingSelectField({ name: 'mt', label: 'Margin Top' })
+ * spacingSelectField({ name: 'mt', label: 'Margin top' })
  * ```
  */
 export const spacingSelectField = ({

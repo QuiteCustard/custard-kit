@@ -13,12 +13,12 @@ const buildContentFields = (
   {
     name: 'hasWysiwyg',
     type: 'checkbox',
-    label: 'Include WYSIWYG?',
+    label: 'Add text?',
     defaultValue: false,
   },
   {
     name: 'overlay',
-    label: 'Apply Gradient Overlay?',
+    label: 'Apply gradient overlay?',
     type: 'checkbox',
     defaultValue: true,
     admin: {
@@ -44,7 +44,7 @@ const buildMediaPickerFields = (
   {
     name: 'type',
     type: 'select',
-    label: 'Media Type',
+    label: 'Media type',
     defaultValue: 'image',
     required: true,
     options: [
@@ -71,7 +71,7 @@ const buildMediaPickerFields = (
     name: 'poster',
     type: 'upload',
     relationTo: imageCollection,
-    label: 'Video Poster Image',
+    label: 'Video poster image',
     required: true,
     admin: { condition: (_, { type } = {}) => type === 'video' },
   },

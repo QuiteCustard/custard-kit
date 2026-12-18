@@ -138,3 +138,14 @@ describe('mediaContentGroupField', () => {
     expect(mediaContentGroupField(options)).not.toBe(mediaContentGroupField(options))
   })
 })
+
+describe('mediaContentFields labels', () => {
+  const fields = mediaContentFields(options)
+
+  it('labels its inputs in plain words and sentence case', () => {
+    expect(named(fields, 'hasWysiwyg')?.label).toBe('Add text?')
+    expect(named(fields, 'overlay')?.label).toBe('Apply gradient overlay?')
+    expect(named(fields, 'type')?.label).toBe('Media type')
+    expect(named(fields, 'poster')?.label).toBe('Video poster image')
+  })
+})

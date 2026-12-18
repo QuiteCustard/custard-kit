@@ -52,13 +52,13 @@ export const animationField = (): Field => ({
     },
     {
       name: 'animation',
-      label: 'Animation Type',
+      label: 'Animation type',
       type: 'select',
       defaultValue: 'fade',
       options: [
-        { label: 'Fade In', value: 'fade' },
-        { label: 'Rise In', value: 'rise' },
-        { label: 'Zoom In', value: 'zoom' },
+        { label: 'Fade in', value: 'fade' },
+        { label: 'Rise in', value: 'rise' },
+        { label: 'Zoom in', value: 'zoom' },
       ],
       admin: {
         condition: (_, siblingData) => !!siblingData.animate,

@@ -10,6 +10,11 @@ describe('validateLinkField', () => {
     expect(validateLinkField('mailto:hello@example.test')).toBe(true)
   })
 
+  it('judges a value with the spaces around it stripped, as a browser reads the href', () => {
+    expect(validateLinkField(' /about')).toBe(true)
+    expect(validateLinkField(' //evil.test')).toBe('Enter a path on this site, such as /about')
+  })
+
   it('refuses a scheme that executes', () => {
     expect(validateLinkField('javascript:alert(1)')).not.toBe(true)
     expect(validateLinkField('data:text/html,x')).not.toBe(true)

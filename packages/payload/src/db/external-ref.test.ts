@@ -219,3 +219,11 @@ describe('composing both hooks on one table', () => {
     expect(new Set(names).size).toBe(2)
   })
 })
+
+describe('externalRefFields labels', () => {
+  it('labels the reference in sentence case', () => {
+    const [, ref] = externalRefFields([{ label: 'Stripe', value: 'stripe' }])
+
+    expect(props(ref).label).toBe('External ref')
+  })
+})

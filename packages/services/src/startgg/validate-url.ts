@@ -1,4 +1,4 @@
-// Allow-list for URL slug segments: letters, numbers, hyphens, underscores
+// Allow-list for URL slug segments: ASCII letters in either case, numbers, hyphens, underscores
 const slugRegex = /^[\w-]+$/
 const maxUrlLength = 500
 
@@ -8,7 +8,7 @@ const tournamentMessage =
   'Enter a start.gg tournament link, such as https://www.start.gg/tournament/spring-cup'
 const tooLongMessage = `Enter a start.gg link of ${maxUrlLength} characters or less`
 const slugMessage =
-  'Enter a start.gg link with only letters, numbers, hyphens and underscores in its path'
+  'Enter a start.gg link with only the letters a-z, numbers, hyphens and underscores in its path'
 
 // The path segments of a pasted start.gg URL, or `shapeMessage` when it is not one.
 const startggPath = (url: string, shapeMessage: string): string[] | string => {
@@ -36,7 +36,7 @@ export type StartggUrlOptions = {
    * slug was stored and otherwise slips past the block.
    */
   blockedEventSlugs?: ReadonlySet<string>
-  /** Message returned for a blocked event. */
+  /** Message returned for a blocked event; "This event can't be synced" by default. */
   blockedMessage?: string
 }
 
@@ -55,7 +55,7 @@ export type StartggUrlOptions = {
  */
 export const validateStartggUrl = (
   url: string,
-  { blockedEventSlugs, blockedMessage = "This tournament can't be synced" }: StartggUrlOptions = {},
+  { blockedEventSlugs, blockedMessage = "This event can't be synced" }: StartggUrlOptions = {},
 ): { tournamentSlug: string; eventSlug: string } | string => {
   const pathParts = startggPath(url, eventMessage)
   if (typeof pathParts === 'string') return pathParts

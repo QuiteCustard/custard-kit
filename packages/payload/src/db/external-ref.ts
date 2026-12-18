@@ -45,7 +45,7 @@ export const externalRefFields = (
   },
   {
     name: 'externalRef',
-    label: 'External Ref',
+    label: 'External ref',
     type: 'text',
     ...(access ? { access } : {}),
     admin: {

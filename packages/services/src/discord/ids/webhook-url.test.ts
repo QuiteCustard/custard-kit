@@ -18,9 +18,30 @@ describe('validateDiscordWebhookUrl', () => {
     ['a lookalike host', 'https://discord.com.evil.test/api/webhooks/123/abc'],
     ['a subdomain trick', 'https://evil.test/discord.com/api/webhooks/123/abc'],
     ['a non-numeric id', 'https://discord.com/api/webhooks/abc/def'],
+    ['only spaces', '   '],
   ])('refuses %s', (_label, value) => {
     expect(validateDiscordWebhookUrl(value)).toBe(
       'Enter a Discord webhook link, such as https://discord.com/api/webhooks/…',
+    )
+  })
+
+  // fetch strips the spaces around a URL before it sends, so a pasted link with a space either side
+  // reaches the same webhook. The send-time check is the same pattern, so a stored padded value
+  // passes there too.
+  it('accepts a webhook URL with spaces, tabs or line breaks around it', () => {
+    const padded = ' \thttps://discord.com/api/webhooks/123/abc\r\n '
+
+    expect(validateDiscordWebhookUrl(padded)).toBe(true)
+    expect(discordWebhookRe.test(padded)).toBe(true)
+  })
+
+  it('refuses a space inside the URL, or one a fetch would keep', () => {
+    const noBreak = String.fromCodePoint(0xa0)
+    const message = 'Enter a Discord webhook link, such as https://discord.com/api/webhooks/…'
+
+    expect(validateDiscordWebhookUrl('https://discord.com/api/webhooks/123/a bc')).toBe(message)
+    expect(validateDiscordWebhookUrl(`${noBreak}https://discord.com/api/webhooks/123/abc`)).toBe(
+      message,
     )
   })
 

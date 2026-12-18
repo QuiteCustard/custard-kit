@@ -19,9 +19,9 @@ export type GuildCaller = { guildId: string; userId: string; refusal: null } | {
 
 /**
  * The server an interaction came from and the member who used it, or the reply that refuses it:
- * "Use this in a server." for a DM, or `requirement.refusal` for a member without the permission.
- * `default_member_permissions` hides a command from members without a permission, but a server can
- * override that, so a command that needs one checks it here too.
+ * "Use this command in a server" for a DM, or `requirement.refusal` for a member without the
+ * permission. `default_member_permissions` hides a command from members without a permission, but a
+ * server can override that, so a command that needs one checks it here too.
  *
  * ```ts
  * const caller = guildCaller(interaction, {

@@ -3,15 +3,15 @@ import { defaultSpacingOptions, spacingSelectField } from './spacing-select-fiel
 
 describe('spacingSelectField', () => {
   it('carries the name and label it was given', () => {
-    const field = spacingSelectField({ name: 'mt', label: 'Margin Top' })
+    const field = spacingSelectField({ name: 'mt', label: 'Margin top' })
 
     expect(field.name).toBe('mt')
-    expect(field.label).toBe('Margin Top')
+    expect(field.label).toBe('Margin top')
     expect(field.type).toBe('select')
   })
 
   it('keeps its default on the default scale', () => {
-    const field = spacingSelectField({ name: 'mt', label: 'Margin Top' })
+    const field = spacingSelectField({ name: 'mt', label: 'Margin top' })
 
     expect(field.defaultValue).toBe('4')
     expect(field.options).toHaveLength(defaultSpacingOptions.length)

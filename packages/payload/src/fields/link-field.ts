@@ -1,5 +1,12 @@
-import { deepMerge, type CollectionSlug, type Field, type GroupField, type Option } from 'payload'
-import { validateLinkUrl } from '@quitecustard/core/url/link-protocol'
+import {
+  deepMerge,
+  type CollectionSlug,
+  type Field,
+  type FieldHook,
+  type GroupField,
+  type Option,
+} from 'payload'
+import { trimLinkUrl, validateLinkUrl } from '@quitecustard/core/url/link-protocol'
 import { phoneField } from './phone-field.js'
 
 /** A select option with a known string value - `Option` itself may be a bare string. */
@@ -8,6 +15,11 @@ type SelectOption = { label: string; value: string }
 // The cast reshapes a literal this file authored, not unknown data: `Field` is a discriminated
 // union, and spreading one member to override `admin` widens `admin` across every member, so the
 // result no longer matches any single branch. A generic `<F extends Field>` fails the same way.
+// The URL check judges the value with its surrounding spaces stripped, so that value is the one
+// stored.
+const storeTrimmedUrl: FieldHook = ({ value }) =>
+  typeof value === 'string' ? trimLinkUrl(value) : value
+
 const withRowWidth = (field: Field): Field =>
   ({ ...field, admin: { ...field.admin, width: '50%' } }) as Field
 
@@ -94,7 +106,8 @@ export const linkField = ({
       type: 'text',
       required: true,
       validate: (value: string | null | undefined) =>
-        !value ? 'Enter a link' : validateLinkUrl(value),
+        !trimLinkUrl(value ?? '') ? 'Enter a link' : validateLinkUrl(value),
+      hooks: { beforeChange: [storeTrimmedUrl] },
       admin: {
         condition: (_, siblingData) => siblingData?.type === 'custom',
       },
@@ -112,7 +125,7 @@ export const linkField = ({
       }),
       {
         name: 'email',
-        label: 'Email Address',
+        label: 'Email address',
         type: 'email',
         required: true,
         admin: {
@@ -142,7 +155,7 @@ export const linkField = ({
   if (staticOptions) {
     linkTypes.push({
       name: 'static',
-      label: 'Static Link',
+      label: 'Static link',
       type: 'select',
       options: staticOptions,
       required: true,

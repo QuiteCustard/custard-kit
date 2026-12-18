@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { type BasePayload, ValidationError } from 'payload'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { isRecord } from '@quitecustard/core/utils/is-record'
+import { startStoragelessPayload } from '@quitecustard/payload/database.fixture.js'
 import { linkField } from './link-field.js'
 
 // Payload nests fields inside rows and groups, so reaching one means walking the tree. Everything
@@ -134,9 +136,7 @@ describe('linkField', () => {
 
       if (!hasValidate(url)) throw new Error('the custom URL field must carry a validator')
 
-      expect(url.validate(value)).toBe(
-        'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor',
-      )
+      expect(url.validate(value)).toBe('Enter a path on this site, such as /about')
     },
   )
 
@@ -195,5 +195,87 @@ describe('linkField', () => {
 
     expect(group.label).toBe('Call to action')
     expect(group.name).toBe('link')
+  })
+
+  it('labels its types and inputs in sentence case', () => {
+    const full = linkField({
+      relationTo: ['pages'],
+      phoneComponent: '@/components/Phone',
+      staticOptions: [{ label: 'Home', value: '/' }],
+    })
+    const type = fieldIn(full, 'type')
+    const labels = Array.isArray(type?.options)
+      ? type.options.map((option) => (isRecord(option) ? option.label : option))
+      : []
+
+    expect(labels).toEqual(['Internal link', 'Custom URL', 'Static link', 'Phone', 'Email'])
+    expect(fieldIn(full, 'url')?.label).toBe('Custom URL')
+    expect(fieldIn(full, 'email')?.label).toBe('Email address')
+    expect(fieldIn(full, 'static')?.label).toBe('Static link')
+  })
+})
+
+describe('linkField custom URL on save', () => {
+  let payload: BasePayload
+  let stored: Record<string, unknown>[]
+
+  beforeAll(async () => {
+    ;({ payload, stored } = await startStoragelessPayload({
+      key: 'link-field',
+      collections: [
+        { slug: 'buttons', fields: [linkField({ relationTo: ['buttons'], disableLabel: true })] },
+      ],
+    }))
+  })
+
+  const create = (url: string) =>
+    payload.create({ collection: 'buttons', data: { link: { type: 'custom', url } } })
+
+  /** The field errors `payload.create` refuses a button with; none when it stores the button. */
+  const createErrors = async (url: string) => {
+    try {
+      await create(url)
+
+      return []
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error
+
+      return error.data.errors.map(({ message, path }) => ({ message, path }))
+    }
+  }
+
+  const storedUrl = async (url: string) => {
+    await create(url)
+
+    const link = stored.at(-1)?.link
+
+    return isRecord(link) ? link.url : undefined
+  }
+
+  // The check judges the value with its surrounding spaces stripped, so the value stored is that
+  // same stripped one, not the raw input the check never saw.
+  it('stores the URL with the spaces around it stripped', async () => {
+    expect(await storedUrl(' /about ')).toBe('/about')
+    expect(await storedUrl('\thttps://example.test/x\n')).toBe('https://example.test/x')
+    expect(await storedUrl('#section')).toBe('#section')
+  })
+
+  it('asks for a link when the URL is only spaces', async () => {
+    expect(await createErrors('   ')).toEqual([{ message: 'Enter a link', path: 'link.url' }])
+  })
+
+  it('refuses a path that leaves the site, naming what to enter instead', async () => {
+    expect(await createErrors(' //evil.test')).toEqual([
+      { message: 'Enter a path on this site, such as /about', path: 'link.url' },
+    ])
+  })
+
+  it('refuses a protocol links never use', async () => {
+    expect(await createErrors('javascript:alert(1)')).toEqual([
+      {
+        message: 'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor',
+        path: 'link.url',
+      },
+    ])
   })
 })

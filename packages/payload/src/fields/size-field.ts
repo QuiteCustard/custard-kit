@@ -12,10 +12,10 @@ export const sizeField = (): SelectField => ({
   defaultValue: 'one-third',
   required: true,
   options: [
-    { label: 'One Quarter', value: 'quarter' },
-    { label: 'One Third', value: 'one-third' },
+    { label: 'One quarter', value: 'quarter' },
+    { label: 'One third', value: 'one-third' },
     { label: 'Half', value: 'half' },
-    { label: 'Two Thirds', value: 'two-thirds' },
+    { label: 'Two thirds', value: 'two-thirds' },
     { label: 'Full', value: 'full' },
   ],
 })

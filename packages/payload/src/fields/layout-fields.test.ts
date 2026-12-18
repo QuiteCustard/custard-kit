@@ -111,3 +111,15 @@ describe('every layout field is freshly built', () => {
     expect(props(animationField()).fields).not.toBe(props(animationField()).fields)
   })
 })
+
+describe('animationField labels', () => {
+  it('labels the style and its options in sentence case', () => {
+    const animation = childNamed(animationField(), 'animation')
+    const labels = Array.isArray(animation?.options)
+      ? animation.options.map((option) => (isRecord(option) ? option.label : option))
+      : []
+
+    expect(animation?.label).toBe('Animation type')
+    expect(labels).toEqual(['Fade in', 'Rise in', 'Zoom in'])
+  })
+})

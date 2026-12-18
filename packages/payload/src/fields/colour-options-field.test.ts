@@ -44,6 +44,11 @@ describe('colourOptionsField', () => {
     expect(childNamed(field, 'custom')?.type).toBe('text')
   })
 
+  it('labels the switch and the custom input in sentence case', () => {
+    expect(childNamed(field, 'hasCustom')?.label).toBe('Custom colour')
+    expect(childNamed(field, 'custom')?.label).toBe('Custom colour')
+  })
+
   it('names and labels the group as asked', () => {
     const renamed = colourOptionsField({
       component,
@@ -399,7 +404,7 @@ describe('colourOptionsField custom colour on drafts', () => {
       payload.create({ collection: 'drafts', data: { bg: { hasCustom: true, custom: '' } } }),
     )
 
-    expect(payloadLabel).toBe('Colour > Custom Colour')
+    expect(payloadLabel).toBe('Colour > Custom colour')
     expect(await labelOf(() => saveDraft({ bg: { hasCustom: true, custom: 'red;top:0' } }))).toBe(
       payloadLabel,
     )
@@ -532,16 +537,16 @@ describe('colourOptionsField custom colour in a bulk update', () => {
     expect(result.docs).toEqual([])
     expect(result.errors.map(({ id }) => id).sort()).toEqual([...ids].sort())
 
-    for (const { message } of result.errors) expect(message).toContain('Colour > Custom Colour')
+    for (const { message } of result.errors) expect(message).toContain('Colour > Custom colour')
   })
 })
 
 describe('colourOptionsField custom colour error labels', () => {
   // Each group label shape Payload accepts: translations, a function and none at all.
   it.each([
-    [{ en: 'Fond', fr: 'Fond (fr)' }, 'Fond > Custom Colour'],
-    [() => 'backdrop', 'Backdrop > Custom Colour'],
-    [false, 'Custom Colour'],
+    [{ en: 'Fond', fr: 'Fond (fr)' }, 'Fond > Custom colour'],
+    [() => 'backdrop', 'Backdrop > Custom colour'],
+    [false, 'Custom colour'],
   ] as const)('labels a group labelled %s as %s', async (label, expected) => {
     const { payload } = await startStoragelessPayload({
       key: `colour-options-field-label-${expected}`,
@@ -595,7 +600,7 @@ describe('colourOptionsField custom colour written to every locale', () => {
         fr: { hasCustom: true, custom: 'red;top:0' },
       }),
     ).rejects.toMatchObject({
-      data: { errors: [{ message, path: 'bg.custom', label: 'Colour > Custom Colour (fr)' }] },
+      data: { errors: [{ message, path: 'bg.custom', label: 'Colour > Custom colour (fr)' }] },
     })
   })
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { isHttpUrl, sanitiseHttpUrl, validateLinkUrl } from './link-protocol.js'
+import { isHttpUrl, sanitiseHttpUrl, trimLinkUrl, validateLinkUrl } from './link-protocol.js'
 
 const defaultMessage = 'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor'
+const offSiteMessage = 'Enter a path on this site, such as /about'
 
 describe('validateLinkUrl', () => {
   it('allows the protocols an href may carry', () => {
@@ -38,8 +39,9 @@ describe('validateLinkUrl', () => {
     ['tab smuggled', '/\t/evil.test'],
     ['newline smuggled', '/\n/evil.test'],
     ['backslash then slash', '/\\/evil.test'],
+    ['leading space before scheme-relative', ' //evil.test'],
   ])('refuses an off-origin redirect: %s', (_label, value) => {
-    expect(validateLinkUrl(value)).toBe(defaultMessage)
+    expect(validateLinkUrl(value)).toBe(offSiteMessage)
   })
 
   it('honours a caller’s protocol allowlist', () => {
@@ -54,6 +56,62 @@ describe('validateLinkUrl', () => {
       'Enter a link starting with https://, a /path or a #anchor',
     )
     expect(validateLinkUrl('https://a.test', [])).toBe('Enter a /path or a #anchor')
+  })
+
+  // The message names only the http(s) spelling the allowlist takes, so following it never leads to
+  // a value the same check refuses.
+  it('names the http spelling the allowlist takes', () => {
+    expect(validateLinkUrl('https://a.test', ['http:'])).toBe(
+      'Enter a link starting with http://, a /path or a #anchor',
+    )
+    expect(validateLinkUrl('http://a.test', ['https:'])).toBe(
+      'Enter a link starting with https://, a /path or a #anchor',
+    )
+    expect(validateLinkUrl('ftp://a.test', ['https:', 'http:'])).toBe(
+      'Enter a link starting with https://, a /path or a #anchor',
+    )
+    expect(validateLinkUrl('http://a.test', ['http:'])).toBe(true)
+  })
+
+  it('reads a protocol given without its colon, or in capitals, as that protocol', () => {
+    expect(validateLinkUrl('ftp://a.test', ['tel', 'HTTPS:'])).toBe(
+      'Enter a link starting with tel:, https://, a /path or a #anchor',
+    )
+    expect(validateLinkUrl('tel:+441234567890', ['tel'])).toBe(true)
+    expect(validateLinkUrl('https://a.test', ['HTTPS:'])).toBe(true)
+  })
+
+  it('judges a value as a browser reads an href, with its surrounding spaces stripped', () => {
+    expect(validateLinkUrl(' /about')).toBe(true)
+    expect(validateLinkUrl('/about \n')).toBe(true)
+    expect(validateLinkUrl('\t#section')).toBe(true)
+    expect(validateLinkUrl(' https://a.test ')).toBe(true)
+    expect(validateLinkUrl(' javascript:alert(1)')).toBe(defaultMessage)
+  })
+
+  // A browser strips only C0 controls and spaces from an href. A no-break space stays, so a value
+  // behind one resolves as a relative path to a page that doesn't exist.
+  it('refuses a link behind a space a browser keeps', () => {
+    const noBreak = String.fromCodePoint(0xa0)
+
+    expect(validateLinkUrl(`${noBreak}/about`)).toBe(defaultMessage)
+    expect(validateLinkUrl(`${noBreak}https://a.test`)).toBe(defaultMessage)
+  })
+
+  it('treats a value of spaces alone as empty', () => {
+    expect(validateLinkUrl('   ')).toBe(true)
+  })
+})
+
+describe('trimLinkUrl', () => {
+  it('strips the C0 controls and spaces a browser strips from an href, and nothing else', () => {
+    const noBreak = String.fromCodePoint(0xa0)
+
+    expect(trimLinkUrl(' /about \n')).toBe('/about')
+    expect(trimLinkUrl(`${String.fromCodePoint(0)}${String.fromCodePoint(0x1f)}/a`)).toBe('/a')
+    expect(trimLinkUrl(`${noBreak}/about`)).toBe(`${noBreak}/about`)
+    expect(trimLinkUrl('/a b')).toBe('/a b')
+    expect(trimLinkUrl('  ')).toBe('')
   })
 })
 

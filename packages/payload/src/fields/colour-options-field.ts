@@ -12,7 +12,7 @@ import { cssColour } from '@quitecustard/core/utils/css-colour'
 import { isRecord } from '@quitecustard/core/utils/is-record'
 import { colourPickerComponent, colourPickerField } from './colour-picker-field.js'
 
-const customLabel = 'Custom Colour'
+const customLabel = 'Custom colour'
 
 const customColourMessage =
   'Enter a colour as a hex code, such as #1a2b3c, or as rgb(), hsl() or oklch()'
@@ -164,7 +164,7 @@ export const colourOptionsField = ({
     fields: [
       {
         name: 'hasCustom',
-        label: 'Custom Colour',
+        label: customLabel,
         type: 'checkbox',
         defaultValue: false,
       },

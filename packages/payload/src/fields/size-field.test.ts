@@ -33,3 +33,12 @@ describe('sizeField', () => {
     expect(sizeField().required).toBe(true)
   })
 })
+
+describe('sizeField labels', () => {
+  it('labels the widths in sentence case', () => {
+    const { options } = sizeField()
+    const labels = options.map((option) => (typeof option === 'string' ? option : option.label))
+
+    expect(labels).toEqual(['One quarter', 'One third', 'Half', 'Two thirds', 'Full'])
+  })
+})

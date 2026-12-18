@@ -95,3 +95,12 @@ describe('heroField', () => {
     expect(heroField({ imageCollection: 'images', videoCollection: 'videos' })).not.toBe(field)
   })
 })
+
+describe('heroField labels', () => {
+  const field = heroField({ imageCollection: 'images', videoCollection: 'videos' })
+
+  it('labels its inputs in sentence case', () => {
+    expect(childNamed(field, 'type')?.label).toBe('Media type')
+    expect(childNamed(field, 'poster')?.label).toBe('Video poster image')
+  })
+})
