@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { isStartggUrl, validateStartggTournamentUrl, validateStartggUrl } from './validate-url.js'
 
+const eventMessage =
+  'Enter a start.gg event link, such as https://www.start.gg/tournament/spring-cup/event/singles'
+const tournamentMessage =
+  'Enter a start.gg tournament link, such as https://www.start.gg/tournament/spring-cup'
+const tooLongMessage = 'Enter a start.gg link of 500 characters or less'
+const slugMessage =
+  'Enter a start.gg link with only letters, numbers, hyphens and underscores in its path'
+
 describe('validateStartggUrl', () => {
   it('parses an event URL into its two slugs', () => {
     expect(validateStartggUrl('https://start.gg/tournament/abc/event/singles')).toEqual({
@@ -22,28 +30,22 @@ describe('validateStartggUrl', () => {
   })
 
   it('refuses another host', () => {
-    expect(validateStartggUrl('https://evil.test/tournament/abc/event/singles')).toBe(
-      'Invalid Start.gg URL: domain must be start.gg',
-    )
+    expect(validateStartggUrl('https://evil.test/tournament/abc/event/singles')).toBe(eventMessage)
   })
 
   it('refuses a URL that is not an event', () => {
-    expect(typeof validateStartggUrl('https://start.gg/tournament/abc')).toBe('string')
-    expect(typeof validateStartggUrl('https://start.gg/user/xyz')).toBe('string')
+    expect(validateStartggUrl('https://start.gg/tournament/abc')).toBe(eventMessage)
+    expect(validateStartggUrl('https://start.gg/user/xyz')).toBe(eventMessage)
   })
 
   it('refuses malformed input', () => {
-    expect(validateStartggUrl('not a url')).toBe('Invalid URL format')
-    expect(validateStartggUrl(`https://start.gg/${'a'.repeat(600)}`)).toBe(
-      'Invalid Start.gg URL: URL too long',
-    )
+    expect(validateStartggUrl('not a url')).toBe(eventMessage)
+    expect(validateStartggUrl(`https://start.gg/${'a'.repeat(600)}`)).toBe(tooLongMessage)
   })
 
   // The slugs are interpolated into an API query, so anything outside [\w-] is refused.
   it('refuses slugs with characters outside the allowlist', () => {
-    expect(validateStartggUrl('https://start.gg/tournament/a b/event/singles')).toBe(
-      'Invalid Start.gg URL: slug contains invalid characters',
-    )
+    expect(validateStartggUrl('https://start.gg/tournament/a b/event/singles')).toBe(slugMessage)
   })
 
   it('applies a caller’s blocklist with a caller’s message', () => {
@@ -60,6 +62,14 @@ describe('validateStartggUrl', () => {
     ).toMatchObject({
       tournamentSlug: 'abc',
     })
+  })
+
+  it('refuses a blocked event with its own message when the caller gives none', () => {
+    const options = { blockedEventSlugs: new Set(['tournament/abc/event/singles']) }
+
+    expect(validateStartggUrl('https://start.gg/tournament/abc/event/singles', options)).toBe(
+      "This tournament can't be synced",
+    )
   })
 
   it('has no blocklist of its own', () => {
@@ -94,31 +104,29 @@ describe('validateStartggTournamentUrl', () => {
   // A URL that merely CONTAINS "start.gg/tournament/x" is not a start.gg URL: the host decides.
   it('refuses another host, however the path reads', () => {
     expect(validateStartggTournamentUrl('https://evil.test/start.gg/tournament/abc')).toBe(
-      'Invalid Start.gg URL: domain must be start.gg',
+      tournamentMessage,
     )
     expect(validateStartggTournamentUrl('https://start.gg.evil.test/tournament/abc')).toBe(
-      'Invalid Start.gg URL: domain must be start.gg',
+      tournamentMessage,
     )
   })
 
   it('refuses a URL that names no tournament', () => {
-    expect(typeof validateStartggTournamentUrl('https://start.gg/tournament')).toBe('string')
-    expect(typeof validateStartggTournamentUrl('https://start.gg/user/xyz')).toBe('string')
-    expect(typeof validateStartggTournamentUrl('https://start.gg/')).toBe('string')
+    expect(validateStartggTournamentUrl('https://start.gg/tournament')).toBe(tournamentMessage)
+    expect(validateStartggTournamentUrl('https://start.gg/user/xyz')).toBe(tournamentMessage)
+    expect(validateStartggTournamentUrl('https://start.gg/')).toBe(tournamentMessage)
   })
 
   it('refuses malformed input', () => {
-    expect(validateStartggTournamentUrl('not a url')).toBe('Invalid URL format')
+    expect(validateStartggTournamentUrl('not a url')).toBe(tournamentMessage)
     expect(validateStartggTournamentUrl(`https://start.gg/tournament/${'a'.repeat(600)}`)).toBe(
-      'Invalid Start.gg URL: URL too long',
+      tooLongMessage,
     )
   })
 
   // The slug is interpolated into an API query, so anything outside [\w-] is refused.
   it('refuses a slug with characters outside the allowlist', () => {
-    expect(validateStartggTournamentUrl('https://start.gg/tournament/a b')).toBe(
-      'Invalid Start.gg URL: slug contains invalid characters',
-    )
+    expect(validateStartggTournamentUrl('https://start.gg/tournament/a b')).toBe(slugMessage)
   })
 })
 

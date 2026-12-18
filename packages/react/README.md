@@ -27,7 +27,7 @@ so below.
   runs the action in a transition, sets `error` when the action answers `{ error: string }`, and
   otherwise calls `onSuccess` with the result and then refreshes the route. An action that throws
   (a dropped connection, a crashed action) sets `error` to `failureMessage`
-  (`useActionRunner({ failureMessage })`, default "Something went wrong. Please try again.")
+  (`useActionRunner({ failureMessage })`, default "Couldn't finish that. Try again.")
   instead of reaching an error boundary; Next's `redirect()` and `notFound()` still pass through.
   Needs `next`.
 

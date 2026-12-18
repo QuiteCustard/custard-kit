@@ -20,7 +20,9 @@ describe('guildCaller', () => {
   it('refuses a DM', () => {
     const interaction = fakeCommandInteraction({ name: 'setup', directMessage: true })
 
-    expect(guildCaller(interaction, manageGuild)).toEqual({ refusal: 'Use this in a server.' })
+    expect(guildCaller(interaction, manageGuild)).toEqual({
+      refusal: 'Use this command in a server',
+    })
   })
 
   it('refuses a member without the permission, with the given reply', () => {

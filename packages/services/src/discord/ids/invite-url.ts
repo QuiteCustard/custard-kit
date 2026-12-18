@@ -6,7 +6,7 @@ const invitePath = /^\/invite\/[A-Za-z0-9-]+\/?$/
  * `discord.com/invite/<code>` (also `discordapp.com`), over http(s).
  *
  * ```ts
- * validate: (value) => (!value || isDiscordInviteUrl(value) ? true : 'Must be a Discord invite link')
+ * validate: (value) => (!value || isDiscordInviteUrl(value) ? true : 'Enter a Discord invite link, such as https://discord.gg/abc123')
  * ```
  *
  * For a field that renders as "join our Discord", where any other URL that clears a protocol check

@@ -4,6 +4,8 @@ import { fieldHookArgs } from '@quitecustard/payload/payload.fixture.js'
 
 const normalise = (value: unknown) => normaliseSocialUrl(fieldHookArgs({ value }))
 
+const message = 'Enter a profile link, such as https://example.com/name'
+
 describe('normaliseSocialUrl', () => {
   // Next's <Link> treats a bare host as a RELATIVE path, so an un-prefixed value would navigate to
   // /x.test/abc on the site's own domain.
@@ -58,20 +60,20 @@ describe('validateSocialUrl', () => {
   })
 
   it('refuses a value that is not a URL at all', () => {
-    expect(typeof validateSocialUrl('not a url at all')).toBe('string')
-    expect(typeof validateSocialUrl('http://')).toBe('string')
+    expect(validateSocialUrl('not a url at all')).toBe(message)
+    expect(validateSocialUrl('http://')).toBe(message)
   })
 
   // `https://` + `ftp://x.test` parses as a perfectly good https URL whose HOST is `ftp`, so a
   // scheme-bearing value has to be judged on its own scheme rather than after prefixing.
   it('refuses a non-http(s) scheme instead of prefixing one', () => {
-    expect(validateSocialUrl('ftp://x.test')).toBe('Must be an http(s) URL')
-    expect(validateSocialUrl('file:///etc/passwd')).toBe('Must be an http(s) URL')
-    expect(validateSocialUrl('  ftp://x.test  ')).toBe('Must be an http(s) URL')
+    expect(validateSocialUrl('ftp://x.test')).toBe(message)
+    expect(validateSocialUrl('file:///etc/passwd')).toBe(message)
+    expect(validateSocialUrl('  ftp://x.test  ')).toBe(message)
   })
 
   it('refuses a scheme that does not survive prefixing either', () => {
-    expect(validateSocialUrl('javascript:alert(1)')).toBe('Must be a valid URL')
+    expect(validateSocialUrl('javascript:alert(1)')).toBe(message)
   })
 
   // A port is not a scheme; testing for a bare colon would refuse a legitimate host.

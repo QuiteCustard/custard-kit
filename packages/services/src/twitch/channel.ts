@@ -10,9 +10,9 @@ const twitchLoginPattern = /^\w{3,25}$/
  * for client-side validation without dragging an API client along with it.
  */
 export const validateTwitchChannel = (value: string | null | undefined): true | string => {
-  if (!value) return 'Channel name required'
+  if (!value) return 'Enter a Twitch channel name'
   if (!twitchLoginPattern.test(value.trim()))
-    return 'Enter just the channel name (letters, numbers, underscore), not a URL.'
+    return 'Enter only the channel name: 3-25 letters, numbers or underscores'
 
   return true
 }

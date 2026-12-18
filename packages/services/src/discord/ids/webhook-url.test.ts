@@ -19,7 +19,9 @@ describe('validateDiscordWebhookUrl', () => {
     ['a subdomain trick', 'https://evil.test/discord.com/api/webhooks/123/abc'],
     ['a non-numeric id', 'https://discord.com/api/webhooks/abc/def'],
   ])('refuses %s', (_label, value) => {
-    expect(typeof validateDiscordWebhookUrl(value)).toBe('string')
+    expect(validateDiscordWebhookUrl(value)).toBe(
+      'Enter a Discord webhook link, such as https://discord.com/api/webhooks/…',
+    )
   })
 
   it('treats empty as somebody else’s problem', () => {

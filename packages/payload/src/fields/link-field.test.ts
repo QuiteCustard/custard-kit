@@ -120,8 +120,8 @@ describe('linkField', () => {
     expect(url.validate('https://example.test')).toBe(true)
     expect(url.validate('/about')).toBe(true)
     expect(url.validate('#anchor')).toBe(true)
-    expect(url.validate('')).toBe('URL required')
-    expect(url.validate(null)).toBe('URL required')
+    expect(url.validate('')).toBe('Enter a link')
+    expect(url.validate(null)).toBe('Enter a link')
     expect(typeof url.validate('javascript:alert(1)')).toBe('string')
   })
 
@@ -134,7 +134,9 @@ describe('linkField', () => {
 
       if (!hasValidate(url)) throw new Error('the custom URL field must carry a validator')
 
-      expect(url.validate(value)).toBe('Invalid URL')
+      expect(url.validate(value)).toBe(
+        'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor',
+      )
     },
   )
 

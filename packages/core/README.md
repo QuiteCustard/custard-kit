@@ -21,6 +21,9 @@ Every module is a subpath export, so TypeScript needs `moduleResolution` set to 
 
 - `utils/` — sleep, is-record, read-json, one-of, numbers, safe-equal, form-data, slug-to-label,
   rgb-to-hex, cn, held, poll-loop, base64url, signed-token
+- `utils/css-colour` — `cssColour(value)`: the value trimmed when it is exactly one hex,
+  `rgb()`, `rgba()`, `hsl()`, `hsla()` or `oklch()` colour, else null, so an author-editable
+  colour can't carry a second declaration into an inline `style`
 - `format/` — normalise (transliteration/slug/IGN pipeline), get-initials, ordinal, sanitise-text,
   profanity
 - `format/date` — isValidDate, dateRangeReversed, dateRangeNotAfter, and the `<input type="datetime-local">` ↔ ISO

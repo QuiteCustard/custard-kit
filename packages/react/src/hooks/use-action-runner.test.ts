@@ -115,7 +115,7 @@ describe('useActionRunner', () => {
       throw new Error('fetch failed')
     })
 
-    expect(result.current.error).toBe('Something went wrong. Please try again.')
+    expect(result.current.error).toBe("Couldn't finish that. Try again.")
   })
 
   it('lets Next’s own redirect through instead of showing it as a failure', async () => {

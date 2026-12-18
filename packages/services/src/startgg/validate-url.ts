@@ -2,20 +2,27 @@
 const slugRegex = /^[\w-]+$/
 const maxUrlLength = 500
 
-// The path segments of a pasted start.gg URL, or the message explaining why it is not one.
-const startggPath = (url: string): string[] | string => {
-  if (url.length > maxUrlLength) return 'Invalid Start.gg URL: URL too long'
+const eventMessage =
+  'Enter a start.gg event link, such as https://www.start.gg/tournament/spring-cup/event/singles'
+const tournamentMessage =
+  'Enter a start.gg tournament link, such as https://www.start.gg/tournament/spring-cup'
+const tooLongMessage = `Enter a start.gg link of ${maxUrlLength} characters or less`
+const slugMessage =
+  'Enter a start.gg link with only letters, numbers, hyphens and underscores in its path'
+
+// The path segments of a pasted start.gg URL, or `shapeMessage` when it is not one.
+const startggPath = (url: string, shapeMessage: string): string[] | string => {
+  if (url.length > maxUrlLength) return tooLongMessage
 
   let urlObj: URL
 
   try {
     urlObj = new URL(url)
   } catch {
-    return 'Invalid URL format'
+    return shapeMessage
   }
 
-  if (urlObj.hostname !== 'start.gg' && urlObj.hostname !== 'www.start.gg')
-    return 'Invalid Start.gg URL: domain must be start.gg'
+  if (urlObj.hostname !== 'start.gg' && urlObj.hostname !== 'www.start.gg') return shapeMessage
 
   return urlObj.pathname.split('/').filter(Boolean)
 }
@@ -48,21 +55,17 @@ export type StartggUrlOptions = {
  */
 export const validateStartggUrl = (
   url: string,
-  {
-    blockedEventSlugs,
-    blockedMessage = 'This tournament cannot be synced.',
-  }: StartggUrlOptions = {},
+  { blockedEventSlugs, blockedMessage = "This tournament can't be synced" }: StartggUrlOptions = {},
 ): { tournamentSlug: string; eventSlug: string } | string => {
-  const pathParts = startggPath(url)
+  const pathParts = startggPath(url, eventMessage)
   if (typeof pathParts === 'string') return pathParts
 
   if (pathParts[0] !== 'tournament' || pathParts[2] !== 'event' || pathParts.length < 4)
-    return 'Invalid Start.gg URL format. Please provide an event URL (e.g. start.gg/tournament/.../event/...)'
+    return eventMessage
 
   const slugParts = pathParts.slice(0, 4)
 
-  if (!slugParts.every((part) => slugRegex.test(part)))
-    return 'Invalid Start.gg URL: slug contains invalid characters'
+  if (!slugParts.every((part) => slugRegex.test(part))) return slugMessage
 
   const eventSlug = slugParts.join('/')
 
@@ -86,16 +89,14 @@ export const validateStartggUrl = (
  * slug is safe to interpolate into an API query.
  */
 export const validateStartggTournamentUrl = (url: string): { tournamentSlug: string } | string => {
-  const pathParts = startggPath(url)
+  const pathParts = startggPath(url, tournamentMessage)
   if (typeof pathParts === 'string') return pathParts
 
   const [section, tournamentSlug] = pathParts
 
-  if (section !== 'tournament' || tournamentSlug === undefined)
-    return 'Invalid Start.gg URL format. Please provide a tournament URL (e.g. start.gg/tournament/...)'
+  if (section !== 'tournament' || tournamentSlug === undefined) return tournamentMessage
 
-  if (!slugRegex.test(tournamentSlug))
-    return 'Invalid Start.gg URL: slug contains invalid characters'
+  if (!slugRegex.test(tournamentSlug)) return slugMessage
 
   return { tournamentSlug }
 }

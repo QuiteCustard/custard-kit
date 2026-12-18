@@ -36,7 +36,7 @@ export const guildCaller = (
   { guild_id: guildId, member }: CallerSource,
   requirement?: GuildCallerRequirement,
 ): GuildCaller => {
-  if (!guildId || !member) return { refusal: 'Use this in a server.' }
+  if (!guildId || !member) return { refusal: 'Use this command in a server' }
 
   const refused = requirement && !hasPermission(member.permissions, requirement.permission)
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { isHttpUrl, sanitiseHttpUrl, validateLinkUrl } from './link-protocol.js'
 
+const defaultMessage = 'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor'
+
 describe('validateLinkUrl', () => {
   it('allows the protocols an href may carry', () => {
     expect(validateLinkUrl('https://example.test/x')).toBe(true)
@@ -37,12 +39,21 @@ describe('validateLinkUrl', () => {
     ['newline smuggled', '/\n/evil.test'],
     ['backslash then slash', '/\\/evil.test'],
   ])('refuses an off-origin redirect: %s', (_label, value) => {
-    expect(validateLinkUrl(value)).toBe('Invalid URL')
+    expect(validateLinkUrl(value)).toBe(defaultMessage)
   })
 
   it('honours a caller’s protocol allowlist', () => {
     expect(validateLinkUrl('mailto:a@b.test', ['https:'])).not.toBe(true)
     expect(validateLinkUrl('https://a.test', ['https:'])).toBe(true)
+  })
+
+  it('tells the editor which links it takes', () => {
+    expect(validateLinkUrl('javascript:alert(1)')).toBe(defaultMessage)
+    expect(validateLinkUrl('not a link')).toBe(defaultMessage)
+    expect(validateLinkUrl('ftp://a.test', ['http:', 'https:'])).toBe(
+      'Enter a link starting with https://, a /path or a #anchor',
+    )
+    expect(validateLinkUrl('https://a.test', [])).toBe('Enter a /path or a #anchor')
   })
 })
 

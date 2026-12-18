@@ -5,6 +5,8 @@ import type { FieldHook } from 'payload'
 const absoluteRe = /^[a-z][a-z0-9+.-]*:\/\//i
 const httpRe = /^https?:\/\//i
 
+const profileMessage = 'Enter a profile link, such as https://example.com/name'
+
 const withScheme = (trimmed: string): string =>
   absoluteRe.test(trimmed) ? trimmed : `https://${trimmed}`
 
@@ -43,15 +45,15 @@ export const validateSocialUrl = (value: string | undefined | null): true | stri
 
   // Checked before prefixing, not after. `https://` + `ftp://x.test` parses as a perfectly good
   // https URL whose HOST is `ftp`, so a scheme-bearing value has to be judged on its own scheme.
-  if (absoluteRe.test(trimmed) && !httpRe.test(trimmed)) return 'Must be an http(s) URL'
+  if (absoluteRe.test(trimmed) && !httpRe.test(trimmed)) return profileMessage
 
   try {
     const { protocol } = new URL(withScheme(trimmed))
 
-    if (protocol !== 'http:' && protocol !== 'https:') return 'Must be an http(s) URL'
+    if (protocol !== 'http:' && protocol !== 'https:') return profileMessage
 
     return true
   } catch {
-    return 'Must be a valid URL'
+    return profileMessage
   }
 }

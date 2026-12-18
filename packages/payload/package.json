@@ -1,6 +1,6 @@
 {
   "name": "@quitecustard/payload",
-  "version": "0.8.3",
+  "version": "0.9.0",
   "description": "Payload v3 helpers: relation narrowing, cached reads tagged for Next, transactions, autosave-vs-unpublish detection, advisory and sync locks, unique slugs and usernames, redirects on rename",
   "keywords": [
     "payload",

@@ -13,5 +13,5 @@ export const discordWebhookRe =
  */
 export const validateDiscordWebhookUrl = (value: string | undefined | null): true | string =>
   value && !discordWebhookRe.test(value)
-    ? 'Must be a Discord webhook URL (https://discord.com/api/webhooks/...)'
+    ? 'Enter a Discord webhook link, such as https://discord.com/api/webhooks/…'
     : true

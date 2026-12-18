@@ -14,7 +14,7 @@ const errorOf = (result: unknown): string | null => {
 
 /** What `useActionRunner` shows when an action throws instead of answering. */
 export type ActionRunnerOptions = {
-  /** Set as `error` when the action throws. Defaults to "Something went wrong. Please try again." */
+  /** Set as `error` when the action throws. Defaults to "Couldn't finish that. Try again." */
   failureMessage?: string
 }
 
@@ -34,7 +34,7 @@ export type ActionRunnerOptions = {
  * Needs the `next` peer dependency (it reads the App Router's `useRouter`).
  */
 export const useActionRunner = ({
-  failureMessage = 'Something went wrong. Please try again.',
+  failureMessage = "Couldn't finish that. Try again.",
 }: ActionRunnerOptions = {}) => {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()

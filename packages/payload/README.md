@@ -104,7 +104,14 @@ collections must not receive one.
 - `link-url` — `validateLinkField`: the link protocol allowlist in the one-argument shape a
   field's `validate` takes
 - `social-url` — `normaliseSocialUrl` (bare host → `https://…`) plus `validateSocialUrl`
-- `colour-picker-field`, `colour-options-field`, `phone-field`, `height-field`, `size-field`,
+- `colour-options-field` — a preset or custom colour. From 0.9.0 the custom value is stored
+  trimmed and must be one hex, `rgb()`, `rgba()`, `hsl()`, `hsla()` or `oklch()` colour (core's
+  `utils/css-colour`). Anything else is refused with "Enter a colour as a hex code, such as
+  #1a2b3c, or as rgb(), hsl() or oklch()", on draft saves, autosaves and `locale: 'all'` writes
+  too. A colour stored before 0.9.0 is kept through saves that leave it unchanged, such as trash,
+  restore and unpublish. Render it through `cssColour` as well: a row written past field
+  validation reaches the page unchecked
+- `colour-picker-field`, `phone-field`, `height-field`, `size-field`,
   `spacing-select-field`, `layout-fields`, `media-content-fields`
 
 ### `db/` — raw SQL, transactions and bulk operations

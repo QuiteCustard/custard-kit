@@ -94,7 +94,7 @@ export const linkField = ({
       type: 'text',
       required: true,
       validate: (value: string | null | undefined) =>
-        !value ? 'URL required' : validateLinkUrl(value),
+        !value ? 'Enter a link' : validateLinkUrl(value),
       admin: {
         condition: (_, siblingData) => siblingData?.type === 'custom',
       },

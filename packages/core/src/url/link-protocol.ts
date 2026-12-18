@@ -13,13 +13,32 @@ const staysOnSameOrigin = (value: string): boolean => {
   }
 }
 
+// http: and https: read as one "https://"; other protocols keep their own spelling ("mailto:").
+const linkMessage = (allowedProtocols: readonly string[]): string => {
+  const starts = [
+    ...new Set(
+      allowedProtocols.map((protocol) =>
+        protocol === 'http:' || protocol === 'https:' ? 'https://' : protocol,
+      ),
+    ),
+  ]
+  const choices = [...starts, 'a /path', 'a #anchor']
+  const last = choices.pop()
+  const list = `${choices.join(', ')} or ${last}`
+
+  return starts.length ? `Enter a link starting with ${list}` : `Enter ${list}`
+}
+
 /**
  * Protocol allowlist for an author-editable URL that renders into an href: root-relative paths,
  * in-page anchors, and the given protocols (default http(s)/mailto:/tel: - never
  * javascript:/data:/vbscript: etc). Empty values pass; presence is each field's own concern.
  *
+ * The refusal names what the field takes, from `allowedProtocols`: by default "Enter a link
+ * starting with https://, mailto:, tel:, a /path or a #anchor".
+ *
  * ```ts
- * validate: (value) => (!value ? 'URL required' : validateLinkUrl(value))
+ * validate: (value) => (!value ? 'Enter a link' : validateLinkUrl(value))
  * ```
  */
 export const validateLinkUrl = (
@@ -28,19 +47,15 @@ export const validateLinkUrl = (
 ): true | string => {
   if (!value) return true
 
+  const message = linkMessage(allowedProtocols)
+
   if (value.startsWith('/') || value.startsWith('#'))
-    return staysOnSameOrigin(value) ? true : 'Invalid URL'
+    return staysOnSameOrigin(value) ? true : message
 
   try {
-    const parsed = new URL(value)
-
-    if (!allowedProtocols.includes(parsed.protocol)) {
-      return `Only ${allowedProtocols.join(', ')}, root-relative (/path), or anchor (#id) links allowed`
-    }
-
-    return true
+    return allowedProtocols.includes(new URL(value).protocol) ? true : message
   } catch {
-    return 'Invalid URL'
+    return message
   }
 }
 
