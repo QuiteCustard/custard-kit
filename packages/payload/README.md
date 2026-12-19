@@ -101,8 +101,8 @@ collections must not receive one.
 - `owner-field` — a relationship auto-stamped to the creating user, refused on update by field-level
   access rather than by `admin.readOnly`, which Payload never consults on a write
 - `seo-tab` — over `@payloadcms/plugin-seo`'s field factories
-- `link-url` — `validateLinkField`: the link protocol allowlist in the one-argument shape a
-  field's `validate` takes
+- `link-url` — `validateLinkField`: the link protocol allowlist as a field's `validate`, which
+  also asks for a link when the field is `required` and empty or only spaces
 - `social-url` — `normaliseSocialUrl` (bare host → `https://…`) plus `validateSocialUrl`
 - `colour-options-field` — a preset or custom colour. From 0.9.0 the custom value is stored
   trimmed and must be one hex, `rgb()`, `rgba()`, `hsl()`, `hsla()` or `oklch()` colour (core's

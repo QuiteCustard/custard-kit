@@ -41,8 +41,19 @@ describe('validateTwitchChannel', () => {
 
   // The field stores the value as typed, and the name goes into a Helix query and a player URL
   // as it is, so a space around it would look up a channel that doesn't exist.
-  it('refuses a name with spaces around it', () => {
-    expect(validateTwitchChannel(' abc')).toBe(nameOnly)
-    expect(validateTwitchChannel('abc ')).toBe(nameOnly)
+  it('refuses a name with spaces around it, naming the spaces', () => {
+    expect(validateTwitchChannel(' abc')).toBe('Remove the spaces around the channel name')
+    expect(validateTwitchChannel('abc ')).toBe('Remove the spaces around the channel name')
+    expect(validateTwitchChannel(' rematchesports ')).toBe(
+      'Remove the spaces around the channel name',
+    )
+    expect(validateTwitchChannel('\tabc\n')).toBe('Remove the spaces around the channel name')
+  })
+
+  // The spaces message only stands alone when removing them leaves a valid name.
+  it('names the login rules when the name inside the spaces is not a login either', () => {
+    expect(validateTwitchChannel(' a b ')).toBe(nameOnly)
+    expect(validateTwitchChannel(' ab ')).toBe(nameOnly)
+    expect(validateTwitchChannel(' https://twitch.tv/abc ')).toBe(nameOnly)
   })
 })

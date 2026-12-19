@@ -37,8 +37,12 @@ const optionValues = (field: Record<string, unknown> | null): string[] => {
 
 const hasValidate = (
   field: unknown,
-): field is { validate: (value: unknown) => true | string | undefined } =>
-  isRecord(field) && typeof field.validate === 'function'
+): field is {
+  validate: (value: unknown, options: { required: boolean }) => true | string | undefined
+} => isRecord(field) && typeof field.validate === 'function'
+
+// Payload passes the field's own `required` to its `validate`.
+const required = { required: true }
 
 const hasFilterOptions = (
   field: unknown,
@@ -119,12 +123,12 @@ describe('linkField', () => {
 
     if (!hasValidate(url)) throw new Error('the custom URL field must carry a validator')
 
-    expect(url.validate('https://example.test')).toBe(true)
-    expect(url.validate('/about')).toBe(true)
-    expect(url.validate('#anchor')).toBe(true)
-    expect(url.validate('')).toBe('Enter a link')
-    expect(url.validate(null)).toBe('Enter a link')
-    expect(typeof url.validate('javascript:alert(1)')).toBe('string')
+    expect(url.validate('https://example.test', required)).toBe(true)
+    expect(url.validate('/about', required)).toBe(true)
+    expect(url.validate('#anchor', required)).toBe(true)
+    expect(url.validate('', required)).toBe('Enter a link')
+    expect(url.validate(null, required)).toBe('Enter a link')
+    expect(typeof url.validate('javascript:alert(1)', required)).toBe('string')
   })
 
   // The open-redirect vector: a browser resolves a leading backslash as scheme-relative, so this
@@ -136,7 +140,7 @@ describe('linkField', () => {
 
       if (!hasValidate(url)) throw new Error('the custom URL field must carry a validator')
 
-      expect(url.validate(value)).toBe('Enter a path on this site, such as /about')
+      expect(url.validate(value, required)).toBe('Enter a path on this site, such as /about')
     },
   )
 
@@ -232,9 +236,9 @@ describe('linkField custom URL on save', () => {
     payload.create({ collection: 'buttons', data: { link: { type: 'custom', url } } })
 
   /** The field errors `payload.create` refuses a button with; none when it stores the button. */
-  const createErrors = async (url: string) => {
+  const linkErrors = async (link: Record<string, unknown>) => {
     try {
-      await create(url)
+      await payload.create({ collection: 'buttons', data: { link } })
 
       return []
     } catch (error) {
@@ -243,6 +247,8 @@ describe('linkField custom URL on save', () => {
       return error.data.errors.map(({ message, path }) => ({ message, path }))
     }
   }
+
+  const createErrors = (url: string) => linkErrors({ type: 'custom', url })
 
   const storedUrl = async (url: string) => {
     await create(url)
@@ -262,6 +268,28 @@ describe('linkField custom URL on save', () => {
 
   it('asks for a link when the URL is only spaces', async () => {
     expect(await createErrors('   ')).toEqual([{ message: 'Enter a link', path: 'link.url' }])
+  })
+
+  it('asks for a link when the URL is empty or missing', async () => {
+    expect(await createErrors('')).toEqual([{ message: 'Enter a link', path: 'link.url' }])
+    expect(await linkErrors({ type: 'custom' })).toEqual([
+      { message: 'Enter a link', path: 'link.url' },
+    ])
+  })
+
+  // The link field's own type is `type`, never Lexical's `linkType`, so no value skips the check.
+  it('judges a URL whatever the other link fields hold', async () => {
+    expect(
+      await linkErrors({ type: 'custom', linkType: 'internal', url: 'javascript:alert(1)' }),
+    ).toEqual([
+      {
+        message: 'Enter a link starting with https://, mailto:, tel:, a /path or a #anchor',
+        path: 'link.url',
+      },
+    ])
+    expect(await linkErrors({ type: 'custom', linkType: 'internal', url: '' })).toEqual([
+      { message: 'Enter a link', path: 'link.url' },
+    ])
   })
 
   it('refuses a path that leaves the site, naming what to enter instead', async () => {

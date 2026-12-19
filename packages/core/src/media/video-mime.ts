@@ -40,6 +40,10 @@ const majorBrand = (bytes: Uint8Array): string =>
  * The real video type of an upload, read from its magic bytes rather than its filename or the
  * client-supplied Content-Type. Returns null for anything that isn't MP4, WebM or QuickTime -
  * including the ISO-base-media IMAGE formats (AVIF, HEIC), which share MP4's container.
+ *
+ * Coarser than file-type: the brands `3gp4` and `3gp5` (3GP), `3g2a` (3G2) and `M4V ` read as MP4,
+ * and any Matroska as WebM. For an upload Payload checks again, `detectUploadMimeType` in
+ * `media/upload-mime` splits them as file-type does.
  */
 export const detectVideoMimeType = (bytes: Uint8Array): VideoMediaType | null => {
   // ISO Base Media (MP4 / MOV): "ftyp" box type at bytes 4-7, major brand at 8-11.

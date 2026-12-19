@@ -74,7 +74,7 @@ const linkMessage = (protocols: readonly string[]): string => {
  * the site (`//host`, `/\host`) gets "Enter a path on this site, such as /about".
  *
  * ```ts
- * validate: (value) => (!value ? 'Enter a link' : validateLinkUrl(value))
+ * validate: (value) => (!trimLinkUrl(value ?? '') ? 'Enter a link' : validateLinkUrl(value))
  * ```
  */
 export const validateLinkUrl = (

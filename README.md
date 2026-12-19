@@ -21,8 +21,9 @@ Framework-free. No peer dependencies.
 - `format/` — normalise (transliteration/slug/IGN pipeline), get-initials, ordinal,
   sanitise-text, profanity, date (validity/range/datetime-input helpers +
   locale-aware `formatDate`), amount (locale-aware money formatting)
-- `media/` — image-mime, video-mime (magic-byte sniffing), accent-colour (the colour a page borrows
-  from a logo or hero image, picked from raw pixel bytes)
+- `media/` — image-mime, video-mime (magic-byte sniffing), upload-mime (an upload's type as
+  Payload's own check names it), png-chunks, accent-colour (the colour a page borrows from a logo
+  or hero image, picked from raw pixel bytes)
 - `url/` — stream-target (Twitch/YouTube URL parsing), link-protocol (href protocol allowlist for
   author-editable URL fields)
 - `styles/` — container.css, the `.ck-container` full-bleed grid as plain CSS, widths and gap

@@ -7,15 +7,19 @@ const twitchLoginPattern = /^\w{3,25}$/
  * not a URL.
  *
  * A value of spaces alone counts as empty. A name with spaces around it is refused rather than
- * trimmed, because a field's `validate` can't change what is stored.
+ * trimmed, because a field's `validate` can't change what is stored; when the name inside the
+ * spaces is a valid login, the message asks only for the spaces to go.
  *
  * Free of server-only imports (no fetch, no `process.env`), so it can be bundled into a CMS admin
  * for client-side validation without dragging an API client along with it.
  */
 export const validateTwitchChannel = (value: string | null | undefined): true | string => {
-  if (!value?.trim()) return 'Enter a Twitch channel name'
-  if (!twitchLoginPattern.test(value))
+  const trimmed = value?.trim()
+
+  if (!trimmed) return 'Enter a Twitch channel name'
+  if (!twitchLoginPattern.test(trimmed))
     return 'Enter only the channel name: 3-25 of the letters a-z, numbers or underscores'
+  if (trimmed !== value) return 'Remove the spaces around the channel name'
 
   return true
 }

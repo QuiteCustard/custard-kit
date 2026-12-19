@@ -31,6 +31,12 @@ Every module is a subpath export, so TypeScript needs `moduleResolution` set to 
 - `format/amount` — `formatAmount(amount, symbol, intlLocale)`: locale-aware grouping with the
   caller's own currency symbol
 - `media/` — image-mime, video-mime (magic-byte sniffing, including SVG and GIF)
+- `media/upload-mime` — `detectUploadMimeType(bytes)`: JPEG, PNG, APNG, WebP, GIF, TIFF, AVIF,
+  MP4, M4V, QuickTime or WebM, else null. Any type it returns is the one Payload's upload check
+  (file-type 21) gives the same bytes, so a hook can refuse anything else in its own words before
+  Payload's check runs. Each host picks which of the types it takes
+- `media/png-chunks` — `pngChunks(bytes)`: a PNG's whole chunks in order, with their bounds, up
+  to IEND
 - `media/accent-colour` — pickAccentColour: the most saturated pixel near mid-lightness from raw
   RGB/RGBA bytes (the caller decodes), plus formatRgb / rgbToHex / parseRgb
 - `url/stream-target` — Twitch/YouTube URL parsing
